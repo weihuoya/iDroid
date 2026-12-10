@@ -87,7 +87,11 @@
 
 #include "gpu_link.h"
 
+#ifdef __ANDROID__
 #include "display_out.hpp"
+#else
+#include "display_out_linux.hpp"
+#endif
 
 // SIGUSR2: every thread's frames (module + offset), for a call that never comes back from the
 // library or the driver. Each thread writes its own, one at a time.
@@ -358,7 +362,11 @@ class Host {
     if (display) {
       window.mode_width = static_cast<uint16_t>(display->width());
       window.mode_height = static_cast<uint16_t>(display->height());
+#ifdef __ANDROID__
       rvg_android_set_native_window(display->window());
+#else
+      (void)display->window();  // headless Linux: no display backend yet
+#endif
       config.window = &window;
     }
     if (ram_size_) config.memory_map = &ram_map;

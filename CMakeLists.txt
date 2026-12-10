@@ -44,4 +44,8 @@ add_executable(ikernel
   kernel/kevent.cpp
 )
 target_include_directories(ikernel PRIVATE kernel)
-target_link_options(ikernel PRIVATE -static)
+# The Android package carries ikernel as a static executable; Linux host builds link
+# dynamically. Keep the Android behavior unchanged for the upstream build.
+if(ANDROID)
+  target_link_options(ikernel PRIVATE -static)
+endif()

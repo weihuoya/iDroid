@@ -1,0 +1,106 @@
+# SPDX-License-Identifier: GPL-3.0-or-later
+#
+# Manual GPU builds for the Rocknix/Linux port. The Linux job builds the headless host
+# (gpu-host) and reims-vgpu's host library against Turnip; the macOS job builds the iOS
+# Metal bundle and the guest Metal tests. The workflow is manual only and does not modify
+# or trigger the upstream Android workflows.
+name: Rocknix GPU (Linux arm64)
+
+on:
+  workflow_dispatch:
+
+concurrency:
+  group: rocknix-gpu-${{ github.ref }}
+  cancel-in-progress: true
+
+permissions:
+  contents: read
+
+jobs:
+  linux-gpu:
+    runs-on: ubuntu-24.04-arm
+    timeout-minutes: 150
+    steps:
+      - uses: actions/checkout@v7
+
+      - name: Toolchain
+        run: |
+          sudo apt-get update -q
+          sudo apt-get install -y -q build-essential git pkg-config \
+            libvulkan-dev libdrm-dev libgbm-dev libwayland-dev libxkbcommon-dev \
+            libxkbcommon-x11-dev libx11-dev libxcb1-dev libxext-dev libxrandr-dev \
+            libxrender-dev libxcursor-dev libxi-dev libxinerama-dev libxss-dev \
+            libxtst-dev libxfixes-dev libdecor-0-dev libgl1-mesa-dev libegl1-mesa-dev \
+            libudev-dev clang libclang-dev lld
+          if ! command -v rustup >/dev/null; then
+            curl --proto '=https' --tlsv1.2 -sSf https://sh.rustup.rs | sh -s -- -y --profile minimal
+          fi
+          . "$HOME/.cargo/env"
+          rustup --version
+
+      - name: Sources
+        run: scripts/gpu-sources.sh
+
+      - name: Rust target
+        run: |
+          . "$HOME/.cargo/env"
+          (cd work/src/reims-vgpu && rustup toolchain install && rustup target add aarch64-unknown-linux-gnu)
+
+      - name: Cache cargo and target
+        uses: actions/cache@v6
+        with:
+          path: |
+            ~/.cargo/registry
+            ~/.cargo/git
+            work/src/reims-vgpu/target
+          key: rocknix-gpu-${{ hashFiles('scripts/gpu-sources.sh', 'gpu/patches/*') }}
+          restore-keys: rocknix-gpu-
+
+      - name: Build Linux GPU host
+        run: |
+          . "$HOME/.cargo/env"
+          scripts/rocknix/build-gpu-linux.sh
+          file build/rocknix-gpu/bin/gpu-host build/rocknix-gpu/lib/libreims_vgpu.so
+          ldd build/rocknix-gpu/bin/gpu-host | head -20
+          build/rocknix-gpu/bin/gpu-host 2>&1 | head -5 || true
+
+      - uses: actions/upload-artifact@v7
+        with:
+          name: rocknix-gpu-linux-arm64
+          path: |
+            build/rocknix-gpu/bin/gpu-host
+            build/rocknix-gpu/bin/reims-vgpu-compile
+            build/rocknix-gpu/lib/libreims_vgpu.so
+            build/rocknix-gpu/include/reims_vgpu.h
+          if-no-files-found: error
+
+  macos-guest:
+    runs-on: xcode-27
+    timeout-minutes: 120
+    env:
+      DEVELOPER_DIR: /Applications/Xcode_27.2.app/Contents/Developer
+    steps:
+      - uses: actions/checkout@v7
+
+      - name: Sources
+        run: scripts/gpu-sources.sh
+
+      - name: Metal bundle
+        run: scripts/build-gpu.sh bundle
+
+      - name: Guest tests
+        run: |
+          scripts/build-guest.sh
+          rm -rf build/guest/*.dSYM
+
+      - uses: actions/upload-artifact@v7
+        with:
+          name: rocknix-gpu-ios
+          path: |
+            build/gpu/bundle/reims-graphics.bundle
+            build/guest/metaltri
+            build/guest/metaldev
+            build/guest/metalsurf
+            build/guest/metalblur
+            build/guest/metalfetch
+          if-no-files-found: error
