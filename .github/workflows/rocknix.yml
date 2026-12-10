@@ -6,7 +6,9 @@
 #   gh workflow run rocknix.yml --ref <branch>
 #
 # It builds a native glibc ikernel and fwprep on an arm64 Linux runner, runs the host lock
-# test against the glibc build, and keeps the binaries as the run's artifact.
+# test against the glibc build, and keeps the binaries as the run's artifact. With
+# `release=true` it also packages them as a tarball and publishes a prerelease (not latest)
+# on the release page, so the Android app's update check is not affected.
 #
 # The upstream Test workflow already builds the Android/bionic ikernel on x86-64 and runs
 # it on ubuntu-24.04-arm (IDROID_TARGET=local). This workflow complements that with the
@@ -15,6 +17,15 @@ name: Rocknix (Linux arm64)
 
 on:
   workflow_dispatch:
+    inputs:
+      release:
+        description: Publish the build to the GitHub release page
+        type: boolean
+        default: false
+      tag:
+        description: Release tag
+        type: string
+        default: rocknix-linux-arm64
 
 concurrency:
   group: rocknix-${{ github.ref }}
@@ -89,4 +100,59 @@ jobs:
             build/rocknix/bin/fwprep
             build/rocknix/bin/locktest
             tools/panel.py
+            docs/rocknix-port.md
+            LICENSE
           if-no-files-found: error
+
+  release:
+    needs: build
+    if: inputs.release
+    runs-on: ubuntu-latest
+    permissions:
+      contents: write
+    env:
+      GH_TOKEN: ${{ github.token }}
+      GH_REPO: ${{ github.repository }}
+      TAG: ${{ inputs.tag }}
+    steps:
+      - uses: actions/download-artifact@v8
+        with:
+          name: idroid-rocknix-linux-arm64-${{ github.run_number }}
+          path: dist
+
+      - name: Package
+        run: |
+          set -eux
+          mkdir -p pkg/idroid-rocknix/bin pkg/idroid-rocknix/tools pkg/idroid-rocknix/docs
+          cp dist/build/rocknix/bin/* pkg/idroid-rocknix/bin/
+          cp dist/tools/panel.py pkg/idroid-rocknix/tools/
+          cp dist/docs/rocknix-port.md pkg/idroid-rocknix/docs/
+          cp dist/LICENSE pkg/idroid-rocknix/LICENSE
+          chmod 755 pkg/idroid-rocknix/bin/* pkg/idroid-rocknix/tools/panel.py
+          tar -C pkg -czf idroid-rocknix-linux-arm64.tar.gz idroid-rocknix
+          sha256sum idroid-rocknix-linux-arm64.tar.gz > idroid-rocknix-linux-arm64.tar.gz.sha256
+          cat > NOTES.md <<EOF
+          Native Linux arm64 build for the Rocknix/SM8550 port.
+
+          - glibc \`ikernel\`
+          - \`fwprep\`
+          - glibc \`locktest\`
+          - \`tools/panel.py\`
+
+          Commit: \`${{ github.sha }}\`
+          Run: ${{ github.server_url }}/${{ github.repository }}/actions/runs/${{ github.run_id }}
+
+          This is an experimental prerelease. It contains no Apple firmware.
+          EOF
+
+      - name: Publish
+        run: |
+          set -eux
+          TAG="${TAG:-rocknix-linux-arm64}"
+          if gh release view "$TAG" >/dev/null 2>&1; then
+            gh release edit "$TAG" --title "iDroid Rocknix (Linux arm64)" --notes-file NOTES.md --prerelease --latest=false
+            gh release upload "$TAG" idroid-rocknix-linux-arm64.tar.gz idroid-rocknix-linux-arm64.tar.gz.sha256 --clobber
+          else
+            gh release create "$TAG" idroid-rocknix-linux-arm64.tar.gz idroid-rocknix-linux-arm64.tar.gz.sha256 \
+              --target "$GITHUB_SHA" --title "iDroid Rocknix (Linux arm64)" --notes-file NOTES.md --prerelease --latest=false
+          fi

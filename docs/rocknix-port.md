@@ -608,9 +608,20 @@ echo performance > /sys/class/devfreq/3d00000.gpu/governor
 手动触发（不会因 push/pull_request 自动运行）：
 
 ```sh
+# 只产出 artifact
 gh workflow run rocknix.yml -R weihuoya/iDroid --ref main
+
+# 同时发布到 Release 页（prerelease，不设为 latest）
+gh workflow run rocknix.yml -R weihuoya/iDroid --ref main \
+  -f release=true -f tag=rocknix-linux-arm64
 gh run list -R weihuoya/iDroid --workflow rocknix.yml --limit 1
 ```
+
+Release 页：<https://github.com/weihuoya/iDroid/releases/tag/rocknix-linux-arm64>
+
+发布物是 `idroid-rocknix-linux-arm64.tar.gz` 和对应的 `.sha256`，包含 `bin/ikernel`、
+`bin/fwprep`、`bin/locktest`、`tools/panel.py`、`docs/rocknix-port.md` 和 `LICENSE`。
+Release 标记为 prerelease 且 `--latest=false`，避免影响 Android App 的更新检查；发行物不含固件。
 
 上游 `Test` workflow 已经用 NDK 构建 Android 静态 `ikernel`，并在 `ubuntu-24.04-arm` 上运行
 （`IDROID_TARGET=local`）。本 workflow 补的是 Rocknix 需要的 **glibc 原生构建**，两者并行、
