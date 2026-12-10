@@ -598,11 +598,19 @@ echo performance > /sys/class/devfreq/3d00000.gpu/governor
 
 当前已实现（独立 workflow，不修改上游 workflow）：
 
-- `.github/workflows/rocknix.yml`，运行在 `ubuntu-24.04-arm`；
+- `.github/workflows/rocknix.yml`，仅 `workflow_dispatch` 手动触发，运行在
+  `ubuntu-24.04-arm`；
 - 构建 native glibc `ikernel`（CMake）和 `fwprep`（cgo）；
 - 编译并运行 glibc 版 `tests/host/locktest`；
 - 冒烟：`ikernel` 无参数、空 root；
 - artifact：`ikernel`、`fwprep`、`locktest`、`tools/panel.py`。
+
+手动触发（不会因 push/pull_request 自动运行）：
+
+```sh
+gh workflow run rocknix.yml -R weihuoya/iDroid --ref main
+gh run list -R weihuoya/iDroid --workflow rocknix.yml --limit 1
+```
 
 上游 `Test` workflow 已经用 NDK 构建 Android 静态 `ikernel`，并在 `ubuntu-24.04-arm` 上运行
 （`IDROID_TARGET=local`）。本 workflow 补的是 Rocknix 需要的 **glibc 原生构建**，两者并行、
@@ -682,6 +690,8 @@ ssh root@device 'cd /storage && tar xzf ...'
 - 不修改 `.github/workflows/apk.yml`、`test.yml`、`site.yml`、`issues.yml`、`pr-review.yml`；
 - 唯一改到的上游构建文件是 `CMakeLists.txt`：`-static` 只在 `ANDROID` 下生效，Android CI
   行为不变；
+- 上游源码另有两处 glibc 可移植性 include 修复：`kernel/path.cpp` 的 `<cstdio>`、
+  `kernel/signals.h` 的 `<signal.h>`；rebase 时留意这两个文件；
 - `kernel/` 的源文件列表由现有 CMake target 驱动；上游增删源文件后不需要改 workflow；
 - rebase 后检查：
   1. 上游 `Test`/`APK` workflow 仍通过；
@@ -853,7 +863,8 @@ Android 上 App 沙箱是安全边界；Rocknix 上没有。不要把 iOS guest 
 | `CMakeLists.txt` | `-static` 改为 `if(ANDROID)`；Linux 动态链接；Android 行为不变 |
 | `.github/workflows/rocknix.yml` | 独立 Rocknix arm64 build；不修改上游 workflow |
 | `docs/rocknix-port.md` | 本文 |
-| `kernel/signals.h` / `kernel/entry.S` | glibc `ucontext_t` 偏移验证；必要时调整 `TH_FAST_MC` |
+| `kernel/signals.h` / `kernel/entry.S` | `<signal.h>`；glibc `ucontext_t` 偏移验证；必要时调整 `TH_FAST_MC` |
+| `kernel/path.cpp` | `<cstdio>`；glibc 下 `snprintf` 声明 |
 | `kernel/bsd_net.cpp` | Linux resolver 后端；不能走 Android `dnsproxyd` |
 | `kernel/display_link.h` | 保留 Android；新增 Linux display link 头 |
 | `kernel/gpu.cpp` | Linux surface present 路径；host display context |
