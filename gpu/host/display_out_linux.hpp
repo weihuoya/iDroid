@@ -15,8 +15,10 @@ class DisplayOut {
   bool start(uint32_t width, uint32_t height, const std::string&) {
     width_ = width;
     height_ = height;
-    say_("the display: no Linux display backend; frames fall back to the panel link");
-    return false;
+    // On Linux the library opens its own SDL3 Wayland window from RvgWindowConfig;
+    // this host only supplies the mode size and says that a display exists.
+    say_("the display: SDL3 Wayland window via reims-vgpu");
+    return true;
   }
 
   void* window() const { return nullptr; }

@@ -12,7 +12,7 @@
 - iOS guest 代码继续在 SM8550 的 ARM64 核心上原生执行，不需要 CPU 模拟。
 - `kernel/`（ikernel）、`guest/audio`、`guest/installer`、`tests/guest`、`tools/fwprep` 可以复用；不能复用 Android App。
 - 不能直接安装 APK，也不建议走 Waydroid/Android 容器；那不是“原生 Linux 移植”。
-- GPU 加速是**交付要求**，不是可选项。CPU 软件渲染只作为调试回退，不作为验收路径。
+- GPU 加速是**交付要求**，不是可选项。**不提供 CPU 显示回退**：GPU 不可用时项目不交付，不能用 CPU 渲染/panel viewer 代替。
 - 当前最大的两个真实瓶颈：
   1. `gpu/host/display_out.hpp` 和 `kernel/display_link.h` 是 Android `AHardwareBuffer` 专用显示链路。
   2. 内核 `CONFIG_CMA_SIZE_MBYTES=32` 偏小，GPU/DSI 中断全在 CPU0，GPU governor 为 `simple_ondemand`。
@@ -31,7 +31,7 @@
 
 - 不把 Android App（`app/`）移植到 Rocknix。
 - 不在 Rocknix 上运行 APK/ART/Waydroid。
-- 不把 CPU 软件渲染作为最终交付。
+- 不把 CPU 软件渲染作为最终交付；也不保留 CPU viewer 作为产品回退。
 - 不在仓库或发行物中包含任何 Apple 固件。
 - 不追求首版就支持所有 iOS 功能（App Store 加密应用、DRM 视频等仍受限）。
 
@@ -202,7 +202,7 @@ Display owner -> host:
 - 一个 socket 消息一个包，使用 `SOCK_SEQPACKET` 或 `SOCK_DGRAM`。
 - fd 用 `SCM_RIGHTS`；不要序列化指针。
 - 显示 owner 负责 import 到 KMS/Wayland；host 不直接写 framebuffer。
-- 只有 GPU 显示路径使用这个协议；panel link（TCP 27042）仅保留为调试/回退。
+- 只有 GPU 显示路径使用这个协议；panel link（TCP 27042）只用于调试采集，不作为产品显示路径。
 
 ## 5. GPU 加速（必须）
 
@@ -253,7 +253,7 @@ Display owner -> host:
 
 4. **`kernel/gpu.cpp` / `present_surface`**
    - Linux 下把 surface 的显示交给 host 的 display context，不再走 `AHardwareBuffer`。
-   - `gpu::present_surface` 的 false 回退逻辑保留，但 GPU 交付要求下不应触发 panel link 拷贝。
+   - `gpu::present_surface` 的 false 路径在 GPU 交付中应视为启动失败，不回退到 panel link 显示。
 
 5. **`kernel/signals.h` / `entry.S`**
    - glibc aarch64 的 `ucontext_t` 偏移预计仍是 176；CI 编译时用 `static_assert` 验证。
@@ -488,7 +488,7 @@ echo performance > /sys/class/devfreq/3d00000.gpu/governor
 1. 首次启动向导：设备检查、固件下载、固件准备、启动。
 2. 显示：
    - GPU 路径：接收/持有 DMA-BUF，KMS/Wayland 显示；
-   - 回退：panel link（仅调试）。
+   - 不提供 CPU/panel link 显示回退；GPU 窗口不可用即启动失败。
 3. 输入：
    - Goodix 触摸屏 → panel touch；
    - 手柄/按键 → HID/手势；
@@ -753,7 +753,7 @@ ssh root@device 'cd /storage && tar xzf ...'
 ### 10.2 GPU 验收标准（必须）
 
 - [ ] `gpu-host` 运行，`ikernel --gpu` 启动到 Home Screen。
-- [ ] 显示路径是 GPU 渲染 + DMA-BUF/KMS（或 gamescope 直接扫描出），**不是 panel link CPU 拷贝**。
+- [ ] 显示路径是 GPU 渲染 + Wayland/DMA-BUF/KMS（或 gamescope 直接扫描出），**不是 panel link CPU 拷贝，也不存在 CPU 回退**。
 - [ ] `metaltri`、`metaldev`、`metalsurf`、`metalblur` 通过。
 - [ ] `metalfetch` 像素验证通过。
 - [ ] 连续运行 1 小时无 GPU hang、无 `msm` 报错、无 `gpu-host` 崩溃。
@@ -805,7 +805,7 @@ Android 上 App 沙箱是安全边界；Rocknix 上没有。不要把 iOS guest 
 - `.github/workflows/rocknix.yml` 产出 glibc `ikernel`/`fwprep` artifact。
 - staged root + `ikernel --root` 启动。
 - `tools/panel.py shot` 能看到画面。
-- 验收：无 GPU，仅证明内核/guest 在 Rocknix 上可启动。
+- 验收：仅作为内核/loader 调试，不作为交付；无 GPU 不交付。
 
 ### M1：GPU 链路验证
 
@@ -844,7 +844,7 @@ Android 上 App 沙箱是安全边界；Rocknix 上没有。不要把 iOS guest 
 
 | 风险 | 影响 | 缓解 |
 | --- | --- | --- |
-| Turnip 与 reims-vgpu/metal2vulkan 行为差异 | GPU 路径可能出图错误/挂死 | 先跑 `metaltri`/`metalfetch`；保留 CPU 回退仅调试 |
+| Turnip 与 reims-vgpu/metal2vulkan 行为差异 | GPU 路径可能出图错误/挂死 | 先跑 `metaltri`/`metalfetch`；GPU 不可用则不交付，不做 CPU viewer 回退 |
 | 上游 Linux 窗口仅 X11/XWayland | 多一次合成拷贝 | 尽快上 Wayland/KMS DMA-BUF |
 | KMS master 与 sway/gamescope 冲突 | 无法直接扫描出 | 用 gamescope 或停 sway/独立 VT；考虑 DRM lease |
 | CMA 32 MB 不足 | 显示 buffer 分配失败 | 内核配置/`cma=` 提高到 256–512 MB |
