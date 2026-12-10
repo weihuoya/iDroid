@@ -1,9 +1,10 @@
 # SPDX-License-Identifier: GPL-3.0-or-later
 #
-# Manual GPU builds for the Rocknix/Linux port. The Linux job builds the headless host
-# (gpu-host) and reims-vgpu's host library against Turnip; the macOS job builds the iOS
-# Metal bundle and the guest Metal tests. The workflow is manual only and does not modify
-# or trigger the upstream Android workflows.
+# Manual GPU build for the Rocknix/Linux port. It builds gpu-host and reims-vgpu's host
+# library against Turnip and publishes the packaged result to the rolling `rocknix-gpu`
+# prerelease (not an Actions artifact). The iOS Metal bundle and guest tests are built on
+# the remote Mac (no macOS CI runner) and uploaded to the same release with
+# `gh release upload rocknix-gpu ... --clobber`.
 name: Rocknix GPU (Linux arm64)
 
 on:
@@ -14,7 +15,7 @@ concurrency:
   cancel-in-progress: true
 
 permissions:
-  contents: read
+  contents: write
 
 jobs:
   linux-gpu:
@@ -64,43 +65,38 @@ jobs:
           ldd build/rocknix-gpu/bin/gpu-host | head -20
           build/rocknix-gpu/bin/gpu-host 2>&1 | head -5 || true
 
-      - uses: actions/upload-artifact@v7
-        with:
-          name: rocknix-gpu-linux-arm64
-          path: |
-            build/rocknix-gpu/bin/gpu-host
-            build/rocknix-gpu/bin/reims-vgpu-compile
-            build/rocknix-gpu/lib/libreims_vgpu.so
-            build/rocknix-gpu/include/reims_vgpu.h
-          if-no-files-found: error
-
-  macos-guest:
-    runs-on: xcode-27
-    timeout-minutes: 120
-    env:
-      DEVELOPER_DIR: /Applications/Xcode_27.2.app/Contents/Developer
-    steps:
-      - uses: actions/checkout@v7
-
-      - name: Sources
-        run: scripts/gpu-sources.sh
-
-      - name: Metal bundle
-        run: scripts/build-gpu.sh bundle
-
-      - name: Guest tests
+      - name: Publish release
+        env:
+          GH_TOKEN: ${{ github.token }}
+          GH_REPO: ${{ github.repository }}
         run: |
-          scripts/build-guest.sh
-          rm -rf build/guest/*.dSYM
+          set -eux
+          TAG=rocknix-gpu
+          OUT=out
+          rm -rf "$OUT"
+          mkdir -p "$OUT"
+          cp LICENSE build/rocknix-gpu/LICENSE
+          tar --zstd -cf "$OUT/idroid-rocknix-gpu-linux-arm64.tar.zst"             -C build/rocknix-gpu bin lib include LICENSE
+          (cd "$OUT" && sha256sum idroid-rocknix-gpu-linux-arm64.tar.zst             > idroid-rocknix-gpu-linux-arm64.tar.zst.sha256)
+          cat > NOTES.md <<EOF
+          Linux arm64 GPU host and reims-vgpu library for the Rocknix/SM8550 port.
 
-      - uses: actions/upload-artifact@v7
-        with:
-          name: rocknix-gpu-ios
-          path: |
-            build/gpu/bundle/reims-graphics.bundle
-            build/guest/metaltri
-            build/guest/metaldev
-            build/guest/metalsurf
-            build/guest/metalblur
-            build/guest/metalfetch
-          if-no-files-found: error
+          - bin/gpu-host
+          - bin/reims-vgpu-compile
+          - lib/libreims_vgpu.so
+          - include/reims_vgpu.h
+          - LICENSE
+
+          Commit: \`${{ github.sha }}\`
+          Run: ${{ github.server_url }}/${{ github.repository }}/actions/runs/${{ github.run_id }}
+
+          This is a prerelease. It contains no Apple firmware.
+          EOF
+          if gh release view "$TAG" >/dev/null 2>&1; then
+            gh release upload "$TAG" "$OUT"/* --clobber
+          else
+            gh release create "$TAG" "$OUT"/* --target "$GITHUB_SHA" \
+              --title "iDroid Rocknix GPU (Linux arm64)" --notes-file NOTES.md \
+              --prerelease --latest=false
+          fi
+
