@@ -1,0 +1,126 @@
+# SPDX-License-Identifier: GPL-3.0-or-later
+#
+# Rocknix/Linux arm64 build. This is the only native workflow in this fork: the upstream
+# Android workflows (APK, Test, Site, Issues, PR Review) were removed so that pushes no
+# longer trigger anything. It has no push or pull_request trigger; run it by hand from the
+# Actions UI or with:
+#   gh workflow run rocknix.yml --ref <branch>
+#
+# It builds a native glibc ikernel and fwprep on an arm64 Linux runner, runs the host lock
+# test against the glibc build, and publishes the packaged result to the rolling
+# `rocknix-linux-arm64` prerelease. There are no trigger inputs and no Actions artifact.
+name: Rocknix (Linux arm64)
+
+on:
+  workflow_dispatch:
+
+concurrency:
+  group: rocknix-${{ github.ref }}
+  cancel-in-progress: true
+
+permissions:
+  contents: write
+
+jobs:
+  build:
+    runs-on: ubuntu-24.04-arm
+    timeout-minutes: 30
+    steps:
+      - uses: actions/checkout@v7
+
+      - name: Toolchain
+        run: |
+          sudo apt-get update -q
+          sudo apt-get install -y -q cmake ninja-build g++ libc6-dev
+
+      - uses: actions/setup-go@v7
+        with:
+          go-version-file: tools/fwprep/go.mod
+          cache-dependency-path: tools/fwprep/go.sum
+
+      - name: Build native Linux arm64
+        run: |
+          set -eux
+          mkdir -p build/rocknix/bin
+          (cd tools/fwprep && CGO_ENABLED=1 GOOS=linux GOARCH=arm64 \
+            go build -trimpath -ldflags="-s -w" -o ../../build/rocknix/bin/fwprep .)
+          cmake -S . -B build/rocknix/kernel -G Ninja \
+            -DCMAKE_BUILD_TYPE=RelWithDebInfo \
+            -DCMAKE_CXX_FLAGS="-D_GNU_SOURCE -pthread" \
+            -DCMAKE_EXE_LINKER_FLAGS="-pthread"
+          cmake --build build/rocknix/kernel
+          cp build/rocknix/kernel/ikernel build/rocknix/bin/ikernel
+          file build/rocknix/bin/ikernel build/rocknix/bin/fwprep
+          readelf -h build/rocknix/bin/ikernel | grep -q 'AArch64'
+
+      - name: Host lock test (glibc)
+        run: |
+          set -eux
+          g++ -std=gnu++20 -O2 -pthread -D_GNU_SOURCE -fno-exceptions -fno-rtti \
+            -ffunction-sections -fdata-sections -Wl,--gc-sections \
+            tests/host/locktest.cpp kernel/shm.cpp kernel/bsd_lock.cpp kernel/proc.cpp \
+            kernel/darwin.cpp -o build/rocknix/bin/locktest
+          ./build/rocknix/bin/locktest
+
+      - name: Smoke
+        run: |
+          set -eux
+          set +e
+          build/rocknix/bin/ikernel > ikernel-noargs.log 2>&1
+          noargs=$?
+          set -e
+          cat ikernel-noargs.log
+          test "$noargs" -eq 2
+          grep -q 'usage:' ikernel-noargs.log
+          mkdir -p build/rocknix/empty-root
+          set +e
+          timeout 20 build/rocknix/bin/ikernel --root build/rocknix/empty-root \
+            --panel-port 0 --log load,missing /usr/local/bin/hello
+          empty=$?
+          set -e
+          echo "empty root: exit $empty"
+          test "$empty" -ne 124
+
+      - name: Package and publish release
+        env:
+          GH_TOKEN: ${{ github.token }}
+          GH_REPO: ${{ github.repository }}
+        run: |
+          set -eux
+          TAG=rocknix-linux-arm64
+          OUT=out
+          rm -rf "$OUT"
+          mkdir -p "$OUT"
+          mkdir -p pkg/idroid-rocknix/bin pkg/idroid-rocknix/tools pkg/idroid-rocknix/docs
+          cp build/rocknix/bin/ikernel build/rocknix/bin/fwprep build/rocknix/bin/locktest pkg/idroid-rocknix/bin/
+          cp tools/panel.py pkg/idroid-rocknix/tools/
+          cp docs/rocknix-port.md pkg/idroid-rocknix/docs/
+          cp LICENSE pkg/idroid-rocknix/LICENSE
+          chmod 755 pkg/idroid-rocknix/bin/* pkg/idroid-rocknix/tools/panel.py
+          tar -C pkg -czf "$OUT/idroid-rocknix-linux-arm64.tar.gz" idroid-rocknix
+          (cd "$OUT" && sha256sum idroid-rocknix-linux-arm64.tar.gz \
+            > idroid-rocknix-linux-arm64.tar.gz.sha256)
+          cat > NOTES.md <<EOF
+          Native Linux arm64 build for the Rocknix/SM8550 port.
+
+          - glibc \`ikernel\`
+          - \`fwprep\`
+          - glibc \`locktest\`
+          - \`tools/panel.py\`
+          - \`docs/rocknix-port.md\`
+          - \`LICENSE\`
+
+          Commit: \`${{ github.sha }}\`
+          Run: ${{ github.server_url }}/${{ github.repository }}/actions/runs/${{ github.run_id }}
+
+          This is a prerelease. It contains no Apple firmware.
+          EOF
+          if gh release view "$TAG" >/dev/null 2>&1; then
+            gh release edit "$TAG" --title "iDroid Rocknix (Linux arm64)" \
+              --notes-file NOTES.md --prerelease --latest=false
+            gh release upload "$TAG" "$OUT"/* --clobber
+          else
+            gh release create "$TAG" "$OUT"/* --target "$GITHUB_SHA" \
+              --title "iDroid Rocknix (Linux arm64)" --notes-file NOTES.md \
+              --prerelease --latest=false
+          fi

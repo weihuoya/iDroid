@@ -89,7 +89,11 @@
 
 #include "gpu_link.h"
 
+#ifdef __ANDROID__
 #include "display_out.hpp"
+#else
+#include "display_out_linux.hpp"
+#endif
 #include "frame_hint.hpp"
 
 // SIGUSR2: every thread's frames (module + offset), for a call that never comes back from the
@@ -473,7 +477,11 @@ class Host {
     if (display) {
       window.mode_width = static_cast<uint16_t>(display->width());
       window.mode_height = static_cast<uint16_t>(display->height());
+#ifdef __ANDROID__
       rvg_android_set_native_window(display->window());
+#else
+      (void)display->window();  // headless Linux: no display backend yet
+#endif
       config.window = &window;
     }
     if (ram_size_) config.memory_map = &ram_map;
@@ -1888,6 +1896,9 @@ class Host {
       case kRgfxAccelMethodWaitCompletions: {
         if ((n_in != 1 && n_in != 2) || n_out != 1) return kIOReturnBadArgument;
         std::unique_lock<std::mutex> hold(lock_);
+        // The kext's wait returns once the count changes, or the context is released. A
+        // timeout is no answer: the bundle reads kIOReturnAborted as its thread's
+        // interruption and lets the context go, so the wait goes on until one of those.
         constexpr auto kPeerCheck = std::chrono::milliseconds(200);
         auto next_check = std::chrono::steady_clock::now() + kPeerCheck;
         while (c.wakes == in[0] && !c.closed) {
@@ -1902,8 +1913,8 @@ class Host {
           }
         }
         out[0] = c.wakes;
-        if (c.closed) return kIOReturnNotOpen;
-        return c.wakes == in[0] ? kIOReturnAborted : kIOReturnSuccess;
+        if (c.closed || peer_gone(fd)) return kIOReturnNotOpen;
+        return kIOReturnSuccess;
       }
       case kRgfxAccelMethodSurfaceBlock:
         // In place alone, as ikernel names the surface's pages in the surface RAM (two inputs
@@ -2965,8 +2976,14 @@ class Host {
     std::unique_lock<std::mutex> hold(present_lock_);
     if (surface == refused_surface_) return kIOReturnUnsupported;
     const uint64_t seqno = post_present(surface);
-    auto pending = copies_.emplace(seqno, false).first;
     display_out_->note_presented();
+    if (!display_out_->waits_for_copy()) {
+      // The library's window draws the presented surface itself; there is no app copy to
+      // wait for, and a copy notice never comes.
+      *copied = 1;
+      return kIOReturnSuccess;
+    }
+    auto pending = copies_.emplace(seqno, false).first;
     const bool drawn =
         copy_changed_.wait_for(hold, std::chrono::milliseconds(kPresentDrawnMs), [&] { return pending->second; });
     if (drawn)

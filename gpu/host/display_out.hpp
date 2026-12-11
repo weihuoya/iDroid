@@ -57,6 +57,10 @@ class DisplayOut {
     return link_ >= 0 && showing_ && !retired_;
   }
 
+  // Whether a present's answer waits for the library's copy notice: the image reader's buffer
+  // goes to the app, and the library says once its copy is in it.
+  bool waits_for_copy() const { return true; }
+
   // A second's count, for the log: frames sent, and since the start.
   void note_presented() {
     std::lock_guard<std::mutex> hold(lock_);

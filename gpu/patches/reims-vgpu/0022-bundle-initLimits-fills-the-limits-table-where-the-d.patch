@@ -1,0 +1,83 @@
+From 0000000000000000000000000000000000000000 Mon Sep 17 00:00:00 2001
+From: zhangwei <zwdreams@gmail.com>
+Date: Fri, 11 Dec 2026 12:47:02 +0800
+Subject: [PATCH] bundle: initLimits fills the limits table where the device
+ info is zeros
+
+-[_MTLDevice initLimits] fills _limits from the IOGPU device info, which ikernel answers as
+zeros (kernel/gpu.cpp, selector 2), and then asserts five of the filled limits are above zero:
+_limits.maxColorAttachments, maxIndirectBuffers, maxIndirectTextures, maxIndirectSamplers and
+maxIndirectSamplersPerDevice. RgfxMetalDevice's override does not call the base; it fills the
+whole 264-byte table from the layout measured in the guest (offset 8 of _MTLDevice, 64 32-bit
+fields then maxBufferLength's u64), with an M4's values and maxBufferLength at 4 GiB. Filling
+only the five asserted fields still left SpringBoard's screen black. The boot no longer needs
+--poke of Metal.framework's assertion helpers; docs/rocknix-gpu-status.md section 3 has the
+measured stack.
+
+iDroid: 7622e6a
+Upstream-Status: Pending
+Signed-off-by: zhangwei <zwdreams@gmail.com>
+---
+ guest/bundle/src/RgfxMetalDevice.mm | 29 +++++++++++++++++++++++++++++
+ guest/bundle/src/RgfxMetalPrivate.h |  8 ++++++++
+ 2 files changed, 37 insertions(+)
+
+diff --git a/guest/bundle/src/RgfxMetalDevice.mm b/guest/bundle/src/RgfxMetalDevice.mm
+index fa4b61b0c7ebebfb74d5d92cbc58808da060e23e..60de6cd0e80d3d961e08b02b175695798a4a3f8e 100644
+--- a/guest/bundle/src/RgfxMetalDevice.mm
++++ b/guest/bundle/src/RgfxMetalDevice.mm
+@@ -1852,6 +1852,35 @@ static NSString *rgfxHostNameOf(const RgfxCaps &caps)
+ 
+ // --- limits (RgfxCaps) -------------------------------------------------------
+ 
++// The base's -initLimits fills _limits from the IOGPU device info, which ikernel answers as
++// zeros (kernel/gpu.cpp, selector 2), and asserts five of them > 0. Fill the whole 264-byte
++// table from the measured layout instead of running every boot with --poke on Metal's
++// assertion helpers: the ivar is _MTLDevice's (offset 8 on iOS 27.2.1), its 64 32-bit fields
++// then maxBufferLength's u64. The values are an M4's (macOS 26.6.2's -[_MTLDevice initLimits]
++// table, whose field layout matches this firmware's exactly), with maxBufferLength at 4 GiB.
++- (void)initLimits
++{
++	Ivar iv = class_getInstanceVariable(objc_getClass("_MTLDevice"), "_limits");
++	if (iv == nullptr) {
++		[super initLimits];
++		return;
++	}
++	static const uint32_t kLimits[] = {
++	    512,       16,        128,       31,        128,       16,        4096,      256,
++	    8,         31,        31,        128,       16,        4096,      124,       31,
++	    128,       16,        4096,      31,        128,       16,        4096,      31,
++	    1024,      65536,     0x41800000, 0x43ff8000, 262136,   0,         4,         4096,
++	    16384,     16384,     16384,     2048,      2048,      2048,      16384,     2048,
++	    16,        16,        16,        16,        16,        65536,     16,        124,
++	    64,        500000,    500000,    500000,    500000,    32768,     16,        4,
++	    8,         2,         268435456, 31,        8,         0xffffffff, 32,        31,
++	    0,         1,  // maxBufferLength: 4 GiB
++	};
++	static_assert(sizeof kLimits == 264, "the _limits table is 264 bytes");
++	memcpy(reinterpret_cast<uint8_t *>((__bridge void *)self) + ivar_getOffset(iv), kLimits,
++	       sizeof kLimits);
++}
++
+ - (NSUInteger)maxBufferLength
+ {
+ 	return _caps.size(kRgfxSizeMaxBufferLength);
+diff --git a/guest/bundle/src/RgfxMetalPrivate.h b/guest/bundle/src/RgfxMetalPrivate.h
+index d7e7f948bddf474f0a8fffa5020f87489c9e03ff..1d9bf8221b35a60a48e02847a36f6b4799fddf49 100644
+--- a/guest/bundle/src/RgfxMetalPrivate.h
++++ b/guest/bundle/src/RgfxMetalPrivate.h
+@@ -51,6 +51,14 @@
+ - (nullable instancetype)initWithAcceleratorPort:(mach_port_t)port;
+ @end
+ 
++// measured: iOS 27.2.1 Metal.framework — the base's limit initializer, which fills _limits
++// from the IOGPU device info and ends the process at five of those limits when they are zero
++// (the boot's assertion stack, docs/rocknix-gpu-status.md). RgfxMetalDevice overrides it to
++// fill the five from another device's table where ikernel answers no device info.
++@interface _MTLDevice (RgfxLimits)
++- (void)initLimits;
++@end
++
+ // measured: macOS 27 and 26.6.1 (the x86-64 guest, on our device) Metal.framework — the base
+ // device class's own selectors the Core Image link route calls on `super`, implemented only by
+ // _MTLDevice. `-newLibraryWithData:error:` (`@32@0:8@16^@24`) makes Metal's own library over

@@ -2,6 +2,7 @@
 
 #pragma once
 #include <cstdint>
+#include <signal.h>
 #include <pthread.h>
 #include <ucontext.h>
 

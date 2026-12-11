@@ -1,0 +1,99 @@
+# SPDX-License-Identifier: GPL-3.0-or-later
+#
+# Manual GPU build for the Rocknix/Linux port. It builds gpu-host and reims-vgpu's host
+# library against Turnip and publishes the packaged result to the rolling `rocknix-gpu`
+# prerelease (not an Actions artifact). The iOS Metal bundle and guest tests are built on
+# the remote Mac (no macOS CI runner) and uploaded to the same release with
+# `gh release upload rocknix-gpu ... --clobber`.
+name: Rocknix GPU (Linux arm64)
+
+on:
+  workflow_dispatch:
+
+concurrency:
+  group: rocknix-gpu-${{ github.ref }}
+  cancel-in-progress: true
+
+permissions:
+  contents: write
+
+jobs:
+  linux-gpu:
+    runs-on: ubuntu-24.04-arm
+    timeout-minutes: 150
+    steps:
+      - uses: actions/checkout@v7
+
+      - name: Toolchain
+        run: |
+          sudo apt-get update -q
+          sudo apt-get install -y -q build-essential git pkg-config \
+            libvulkan-dev libdrm-dev libgbm-dev libwayland-dev libxkbcommon-dev \
+            libxkbcommon-x11-dev libx11-dev libxcb1-dev libxext-dev libxrandr-dev \
+            libxrender-dev libxcursor-dev libxi-dev libxinerama-dev libxss-dev \
+            libxtst-dev libxfixes-dev libdecor-0-dev libgl1-mesa-dev libegl1-mesa-dev \
+            libudev-dev clang libclang-dev lld
+          if ! command -v rustup >/dev/null; then
+            curl --proto '=https' --tlsv1.2 -sSf https://sh.rustup.rs | sh -s -- -y --profile minimal
+          fi
+          . "$HOME/.cargo/env"
+          rustup --version
+
+      - name: Sources
+        run: scripts/gpu-sources.sh
+
+      - name: Rust target
+        run: |
+          . "$HOME/.cargo/env"
+          (cd work/src/reims-vgpu && rustup toolchain install && rustup target add aarch64-unknown-linux-gnu)
+
+      - name: Cache cargo and target
+        uses: actions/cache@v6
+        with:
+          path: |
+            ~/.cargo/registry
+            ~/.cargo/git
+            work/src/reims-vgpu/target
+          key: rocknix-gpu-${{ hashFiles('scripts/gpu-sources.sh', 'gpu/patches/*') }}
+          restore-keys: rocknix-gpu-
+
+      - name: Build Linux GPU host
+        run: |
+          . "$HOME/.cargo/env"
+          scripts/rocknix/build-gpu-linux.sh
+          file build/rocknix-gpu/bin/gpu-host build/rocknix-gpu/lib/libreims_vgpu.so
+          ldd build/rocknix-gpu/bin/gpu-host | head -20
+          build/rocknix-gpu/bin/gpu-host 2>&1 | head -5 || true
+
+      - name: Publish release
+        env:
+          GH_TOKEN: ${{ github.token }}
+          GH_REPO: ${{ github.repository }}
+        run: |
+          set -eux
+          TAG=rocknix-gpu
+          OUT=out
+          rm -rf "$OUT"
+          mkdir -p "$OUT"
+          cp LICENSE build/rocknix-gpu/LICENSE
+          tar --zstd -cf "$OUT/idroid-rocknix-gpu-linux-arm64.tar.zst"             -C build/rocknix-gpu bin lib include LICENSE
+          (cd "$OUT" && sha256sum idroid-rocknix-gpu-linux-arm64.tar.zst             > idroid-rocknix-gpu-linux-arm64.tar.zst.sha256)
+          cat > NOTES.md <<EOF
+          Linux arm64 GPU host and reims-vgpu library for the Rocknix/SM8550 port.
+
+          - bin/gpu-host
+          - bin/reims-vgpu-compile
+          - lib/libreims_vgpu.so
+          - include/reims_vgpu.h
+          - LICENSE
+
+          Commit: \`${{ github.sha }}\`
+          EOF
+          if gh release view "$TAG" >/dev/null 2>&1; then
+            gh release upload "$TAG" "$OUT"/* --clobber
+          else
+            gh release create "$TAG" "$OUT"/* --target "$GITHUB_SHA" \
+              --title "iDroid Rocknix GPU (Linux arm64)" --notes-file NOTES.md \
+              --prerelease --latest=false
+          fi
+
