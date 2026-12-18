@@ -8,7 +8,7 @@ on:
   workflow_dispatch:
 
 concurrency:
-  group: rocknix-gpu-${{ github.ref }}
+  group: rocknix-guest-audio-${{ github.ref }}
   cancel-in-progress: true
 
 permissions:
