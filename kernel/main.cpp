@@ -284,13 +284,14 @@ int main(int argc, char** argv) {
   if (identity::phone() && !scratch) {
     // MobileGestalt caches its answers, main-screen-width, -height and -scale among them, and
     // rebuilds the cache only for a new build (its CacheVersion), as a phone's screen never
-    // changes. iDroid's does (--phone-display): SpringBoard would lay the home screen out for
-    // the cached screen (icons of a 320-point layout on a 390-point screen). The cache is
-    // dropped when the display differs from the last boot's, recorded beside the root.
+    // changes. iDroid's does (--phone-display or --panel): SpringBoard would lay the home screen
+    // out for the cached screen (icons of a 320-point layout on a 390-point screen). The cache
+    // is dropped when the display differs from the last boot's, recorded beside the root.
     const auto& phone = identity::get();
+    const uint32_t width = iokit::g_panel_width ? iokit::g_panel_width : phone.panel_width;
+    const uint32_t height = iokit::g_panel_height ? iokit::g_panel_height : phone.panel_height;
     char mode[48];
-    snprintf(mode, sizeof mode, "%ux%u@%u\n", phone.panel_width, phone.panel_height,
-             identity::display_scale());
+    snprintf(mode, sizeof mode, "%ux%u@%u\n", width, height, identity::display_scale());
     std::string d(root);
     while (d.size() > 1 && d.back() == '/') d.pop_back();
     size_t slash = d.find_last_of('/');

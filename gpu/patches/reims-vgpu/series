@@ -54,3 +54,6 @@ Pipeline-creates-are-kept-and-made-again-ahead-of-th.patch
 graphics-show-a-present-once-its-writers-are-submitt.patch
 Texture-descriptor-checks-name-the-texture-type-only.patch
 copied-cache-clean-chunks-in-CPU-base-when-Shared-re.patch
+bundle-a-withRange-selector-s-range-is-carried-only-.patch
+bundle-initLimits-fills-the-limits-table-where-the-d.patch
+Display-rotate-the-window-s-picture-by-REIMS_VGPU_WI.patch

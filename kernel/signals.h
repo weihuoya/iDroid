@@ -3,6 +3,7 @@
 #pragma once
 #include <atomic>
 #include <cstdint>
+#include <signal.h>
 #include <pthread.h>
 #include <ucontext.h>
 
