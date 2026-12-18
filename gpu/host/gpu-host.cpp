@@ -105,6 +105,7 @@
 #include "display_out.hpp"
 #else
 #include "display_out_linux.hpp"
+#include "linux_audio_pipewire.hpp"
 #include "linux_battery.hpp"
 #include "linux_touch.hpp"
 #include "linux_wifi.hpp"
@@ -4112,6 +4113,10 @@ int main(int argc, char** argv) {
   int present_wait_ms = 0;
 #ifndef __ANDROID__
   const char* battery_socket = nullptr;
+  const char* audio_socket = nullptr;
+  const char* volume_socket = nullptr;
+  const char* mic_dir = nullptr;
+  const char* mic_control = nullptr;
   const char* wifi_socket = nullptr;
   const char* wifi_device = nullptr;
   int panel_port = 27042;
@@ -4173,6 +4178,14 @@ int main(int argc, char** argv) {
 #ifndef __ANDROID__
     } else if (!strcmp(argv[arg], "--battery-socket") && arg + 1 < argc) {
       battery_socket = argv[++arg];
+    } else if (!strcmp(argv[arg], "--audio-socket") && arg + 1 < argc) {
+      audio_socket = argv[++arg];
+    } else if (!strcmp(argv[arg], "--volume-socket") && arg + 1 < argc) {
+      volume_socket = argv[++arg];
+    } else if (!strcmp(argv[arg], "--mic-dir") && arg + 1 < argc) {
+      mic_dir = argv[++arg];
+    } else if (!strcmp(argv[arg], "--mic-control") && arg + 1 < argc) {
+      mic_control = argv[++arg];
     } else if (!strcmp(argv[arg], "--wifi-socket") && arg + 1 < argc) {
       wifi_socket = argv[++arg];
     } else if (!strcmp(argv[arg], "--wifi-device") && arg + 1 < argc) {
@@ -4224,6 +4237,11 @@ int main(int argc, char** argv) {
             "                   command that runs the display link's relay as the app's user\n"
 #ifndef __ANDROID__
             "  --battery-socket PATH  feed ikernel's battery link from this host's sysfs battery\n"
+            "  --audio-socket PATH  play ikernel's speaker link through the default PipeWire sink\n"
+            "  --volume-socket PATH  apply the guest's volume to PipeWire playback\n"
+            "  --mic-dir DIR    capture the default PipeWire source when the guest asks; DIR holds\n"
+            "                   the private mic-pcm.fifo and mic-demand.fifo\n"
+            "  --mic-control PATH  capture only while this file holds \"1\" (default: --touch-control)\n"
             "  --wifi-socket PATH   feed ikernel's Wi-Fi link from this host's wireless interface\n"
             "  --wifi-device NAME   wireless interface (default: the first wlan interface)\n"
             "  --panel-port N   forward the touchscreen over ikernel's panel link at TCP port N\n"
@@ -4297,6 +4315,15 @@ int main(int argc, char** argv) {
   }
   if (wifi_socket && *wifi_socket) {
     auto* link = new LinuxWifiLink(say, wifi_socket, wifi_device ? wifi_device : "");
+    link->start();
+  }
+  if (audio_socket && *audio_socket) {
+    auto* link = new LinuxPipeWireAudio(say, audio_socket, volume_socket ? volume_socket : "");
+    link->start();
+  }
+  if (mic_dir && *mic_dir) {
+    const char* control = mic_control ? mic_control : touch_control;
+    auto* link = new LinuxPipeWireMic(say, mic_dir, control ? control : "");
     link->start();
   }
   if (panel_port > 0) {
