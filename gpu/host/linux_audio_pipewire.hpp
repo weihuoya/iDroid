@@ -172,6 +172,7 @@ class PipeWireEndpoint {
     core_ = nullptr;
     context_ = nullptr;
     loop_ = nullptr;
+    running_ = false;
   }
 
  private:
@@ -456,6 +457,7 @@ class LinuxPipeWireMic {
     pw_init(nullptr, nullptr);
     PipeWireEndpoint endpoint;
     if (!endpoint.start(say_, true, "idroid-microphone", &events, this)) {
+      endpoint.stop();
       close(pcm);
       close(demand);
       pw_deinit();
@@ -517,6 +519,7 @@ class LinuxPipeWireMic {
       write_best_effort(pcm, stereo, frames * 4);
       fade = std::min(48, fade + static_cast<int>(frames));
     }
+    endpoint.stop();
     close(pcm);
     close(demand);
     pw_deinit();
