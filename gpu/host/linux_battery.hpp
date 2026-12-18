@@ -8,6 +8,7 @@
 #include <dirent.h>
 #include <errno.h>
 #include <fcntl.h>
+#include <poll.h>
 #include <pthread.h>
 #include <stdint.h>
 #include <stdio.h>
@@ -191,6 +192,24 @@ class LinuxBatteryLink {
     return true;
   }
 
+  static bool wait_one_second(int fd) {
+    pollfd ready{fd, POLLIN, 0};
+    int result;
+    do {
+      result = poll(&ready, 1, 1000);
+    } while (result < 0 && errno == EINTR);
+    if (result < 0 || (ready.revents & (POLLHUP | POLLERR | POLLNVAL))) return false;
+    if (result > 0 && (ready.revents & POLLIN)) {
+      char byte;
+      ssize_t n;
+      do {
+        n = recv(fd, &byte, 1, MSG_DONTWAIT);
+      } while (n < 0 && errno == EINTR);
+      if (n == 0 || (n < 0 && errno != EAGAIN && errno != EWOULDBLOCK)) return false;
+    }
+    return true;
+  }
+
   void run() {
     pthread_setname_np(pthread_self(), "battery-link");
     bool logged = false;
@@ -214,7 +233,7 @@ class LinuxBatteryLink {
                  r.status, r.plugged, r.voltage, r.current, r.charge);
           }
         }
-        std::this_thread::sleep_for(std::chrono::seconds(1));
+        if (!wait_one_second(fd)) break;
       }
       close(fd);
     }

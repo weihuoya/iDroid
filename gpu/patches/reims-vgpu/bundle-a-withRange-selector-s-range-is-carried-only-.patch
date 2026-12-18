@@ -16,11 +16,12 @@ iDroid: 7622e6a
 Upstream-Status: Pending
 Signed-off-by: zhangwei <zwdreams@gmail.com>
 ---
- guest/bundle/src/RgfxCommandObjects.mm | 129 +++++++++++++++++++------
- 1 file changed, 102 insertions(+), 27 deletions(-)
+ guest/bundle/src/RgfxCommandObjects.mm | 134 ++++++++++++++++++++-----
+ guest/bundle/tests/protocol_tests.mm   |  15 ++-
+ 2 files changed, 121 insertions(+), 28 deletions(-)
 
 diff --git a/guest/bundle/src/RgfxCommandObjects.mm b/guest/bundle/src/RgfxCommandObjects.mm
-index 0ecad282b9c7b943bca847ec1b30bb16a0343d9f..c5836aafc0e8b90b8e39fb4808447e5e7746a4fa 100644
+index 0ecad282b9c7b943bca847ec1b30bb16a0343d9f..39a30ec1a23dd7ac90a084b2660984ecf6b3a57c 100644
 --- a/guest/bundle/src/RgfxCommandObjects.mm
 +++ b/guest/bundle/src/RgfxCommandObjects.mm
 @@ -74,13 +74,17 @@
@@ -41,7 +42,7 @@ index 0ecad282b9c7b943bca847ec1b30bb16a0343d9f..c5836aafc0e8b90b8e39fb4808447e5e
  #include <time.h>
  #include <vector>
  
-@@ -332,6 +336,50 @@ uint64_t rgfxNamed(RgfxEncoder *enc, __unsafe_unretained id obj)
+@@ -332,6 +336,55 @@ uint64_t rgfxNamed(RgfxEncoder *enc, __unsafe_unretained id obj)
  	return rgfxNote<kRgfxNamed>(enc, obj);
  }
  
@@ -50,13 +51,18 @@ index 0ecad282b9c7b943bca847ec1b30bb16a0343d9f..c5836aafc0e8b90b8e39fb4808447e5e
 +/// that trusts it would end the process at the vector's length error or at its allocation. A
 +/// refused range binds nothing, as Metal's refusal binds nothing, and the line names the call,
 +/// the range and the process's memory, for the run that returns it.
++static constexpr NSUInteger kRgfxBufferBindingCount = 31;
++static constexpr NSUInteger kRgfxTextureBindingCount = 128;
++static constexpr NSUInteger kRgfxSamplerBindingCount = 16;
++
 +template <typename T>
-+static bool rgfxRangeVector(std::vector<T> &v, NSRange range, const char *method)
++static bool rgfxRangeVector(std::vector<T> &v, NSRange range, NSUInteger capacity,
++                            const char *method)
 +{
 +	if (range.length == 0)
 +		return true;
-+	if (range.length > (1u << 20) || range.location > UINT32_MAX ||
-+	    range.length > UINT32_MAX - range.location)
++	if (range.length > (1u << 20) || range.location > capacity ||
++	    range.length > capacity - range.location)
 +	{
 +		os_log_error(rgfxLog(),
 +		             "RGFX: %s: range location=%llu length=%llu, not carried",
@@ -92,273 +98,319 @@ index 0ecad282b9c7b943bca847ec1b30bb16a0343d9f..c5836aafc0e8b90b8e39fb4808447e5e
  /// rgfxId of a resource the command buffer only reads (a blit's source, an index or indirect
  /// buffer).
  uint64_t rgfxReads(RgfxEncoder *enc, __unsafe_unretained id obj)
-@@ -4717,7 +4765,8 @@ RGFX_LOG_UNRECOGNIZED
+@@ -4717,7 +4770,8 @@ RGFX_LOG_UNRECOGNIZED
                   offsets:(const NSUInteger *)offsets
                 withRange:(NSRange)range
  {
 -	std::vector<RgfxBufferBinding> b(range.length);
 +	std::vector<RgfxBufferBinding> b;
-+	if (!rgfxRangeVector(b, range, __PRETTY_FUNCTION__)) return;
++	if (!rgfxRangeVector(b, range, kRgfxBufferBindingCount, __PRETTY_FUNCTION__)) return;
  	for (NSUInteger i = 0; i < range.length; i++) {
  		b[i].buffer_obj_id = rgfxBinds(_enc, buffers[i]);
  		b[i].offset = offsets[i];
-@@ -4741,7 +4790,8 @@ RGFX_LOG_UNRECOGNIZED
+@@ -4741,7 +4795,8 @@ RGFX_LOG_UNRECOGNIZED
          attributeStrides:(const NSUInteger *)strides
                 withRange:(NSRange)range
  {
 -	std::vector<RgfxBufferStrideBinding> b(range.length);
 +	std::vector<RgfxBufferStrideBinding> b;
-+	if (!rgfxRangeVector(b, range, __PRETTY_FUNCTION__)) return;
++	if (!rgfxRangeVector(b, range, kRgfxBufferBindingCount, __PRETTY_FUNCTION__)) return;
  	for (NSUInteger i = 0; i < range.length; i++) {
  		b[i].buffer_obj_id = rgfxBinds(_enc, buffers[i]);
  		b[i].offset = offsets[i];
-@@ -4766,7 +4816,8 @@ RGFX_LOG_UNRECOGNIZED
+@@ -4766,7 +4821,8 @@ RGFX_LOG_UNRECOGNIZED
  }
  - (void)setVertexTextures:(const id<MTLTexture> __nullable [__nonnull])textures withRange:(NSRange)range
  {
 -	std::vector<RgfxTextureBinding> t(range.length);
 +	std::vector<RgfxTextureBinding> t;
-+	if (!rgfxRangeVector(t, range, __PRETTY_FUNCTION__)) return;
++	if (!rgfxRangeVector(t, range, kRgfxTextureBindingCount, __PRETTY_FUNCTION__)) return;
  	for (NSUInteger i = 0; i < range.length; i++) {
  		bool overSurface = false;
  		t[i].texture_obj_id = rgfxBinds(_enc, textures[i], &overSurface);
-@@ -4784,7 +4835,8 @@ RGFX_LOG_UNRECOGNIZED
+@@ -4784,7 +4840,8 @@ RGFX_LOG_UNRECOGNIZED
  - (void)setVertexSamplerStates:(const id<MTLSamplerState> __nullable [__nonnull])samplers
                       withRange:(NSRange)range
  {
 -	std::vector<RgfxSamplerBinding> s(range.length);
 +	std::vector<RgfxSamplerBinding> s;
-+	if (!rgfxRangeVector(s, range, __PRETTY_FUNCTION__)) return;
++	if (!rgfxRangeVector(s, range, kRgfxSamplerBindingCount, __PRETTY_FUNCTION__)) return;
  	for (NSUInteger i = 0; i < range.length; i++) {
  		s[i].sampler_obj_id = rgfxNamed(_enc, samplers[i]);
  	}
-@@ -4807,7 +4859,8 @@ RGFX_LOG_UNRECOGNIZED
+@@ -4807,7 +4864,8 @@ RGFX_LOG_UNRECOGNIZED
                    lodMaxClamps:(const float *)lodMaxClamps
                       withRange:(NSRange)range
  {
 -	std::vector<RgfxSamplerLodBinding> s(range.length);
 +	std::vector<RgfxSamplerLodBinding> s;
-+	if (!rgfxRangeVector(s, range, __PRETTY_FUNCTION__)) return;
++	if (!rgfxRangeVector(s, range, kRgfxSamplerBindingCount, __PRETTY_FUNCTION__)) return;
  	for (NSUInteger i = 0; i < range.length; i++) {
  		s[i].sampler_obj_id = rgfxNamed(_enc, samplers[i]);
  		std::memcpy(&s[i].lod_min_clamp_bits, &lodMinClamps[i], 4);
-@@ -4831,7 +4884,8 @@ RGFX_LOG_UNRECOGNIZED
+@@ -4831,7 +4889,8 @@ RGFX_LOG_UNRECOGNIZED
                     offsets:(const NSUInteger *)offsets
                   withRange:(NSRange)range
  {
 -	std::vector<RgfxBufferBinding> b(range.length);
 +	std::vector<RgfxBufferBinding> b;
-+	if (!rgfxRangeVector(b, range, __PRETTY_FUNCTION__)) return;
++	if (!rgfxRangeVector(b, range, kRgfxBufferBindingCount, __PRETTY_FUNCTION__)) return;
  	for (NSUInteger i = 0; i < range.length; i++) {
  		b[i].buffer_obj_id = rgfxBinds(_enc, buffers[i]);
  		b[i].offset = offsets[i];
-@@ -4848,7 +4902,8 @@ RGFX_LOG_UNRECOGNIZED
+@@ -4848,7 +4907,8 @@ RGFX_LOG_UNRECOGNIZED
  }
  - (void)setFragmentTextures:(const id<MTLTexture> __nullable [__nonnull])textures withRange:(NSRange)range
  {
 -	std::vector<RgfxTextureBinding> t(range.length);
 +	std::vector<RgfxTextureBinding> t;
-+	if (!rgfxRangeVector(t, range, __PRETTY_FUNCTION__)) return;
++	if (!rgfxRangeVector(t, range, kRgfxTextureBindingCount, __PRETTY_FUNCTION__)) return;
  	for (NSUInteger i = 0; i < range.length; i++) {
  		bool overSurface = false;
  		t[i].texture_obj_id = rgfxBinds(_enc, textures[i], &overSurface);
-@@ -4866,7 +4921,8 @@ RGFX_LOG_UNRECOGNIZED
+@@ -4866,7 +4926,8 @@ RGFX_LOG_UNRECOGNIZED
  - (void)setFragmentSamplerStates:(const id<MTLSamplerState> __nullable [__nonnull])samplers
                         withRange:(NSRange)range
  {
 -	std::vector<RgfxSamplerBinding> s(range.length);
 +	std::vector<RgfxSamplerBinding> s;
-+	if (!rgfxRangeVector(s, range, __PRETTY_FUNCTION__)) return;
++	if (!rgfxRangeVector(s, range, kRgfxSamplerBindingCount, __PRETTY_FUNCTION__)) return;
  	for (NSUInteger i = 0; i < range.length; i++) {
  		s[i].sampler_obj_id = rgfxNamed(_enc, samplers[i]);
  	}
-@@ -4889,7 +4945,8 @@ RGFX_LOG_UNRECOGNIZED
+@@ -4889,7 +4950,8 @@ RGFX_LOG_UNRECOGNIZED
                      lodMaxClamps:(const float *)lodMaxClamps
                         withRange:(NSRange)range
  {
 -	std::vector<RgfxSamplerLodBinding> s(range.length);
 +	std::vector<RgfxSamplerLodBinding> s;
-+	if (!rgfxRangeVector(s, range, __PRETTY_FUNCTION__)) return;
++	if (!rgfxRangeVector(s, range, kRgfxSamplerBindingCount, __PRETTY_FUNCTION__)) return;
  	for (NSUInteger i = 0; i < range.length; i++) {
  		s[i].sampler_obj_id = rgfxNamed(_enc, samplers[i]);
  		std::memcpy(&s[i].lod_min_clamp_bits, &lodMinClamps[i], 4);
-@@ -4916,7 +4973,8 @@ RGFX_LOG_UNRECOGNIZED
+@@ -4916,7 +4978,8 @@ RGFX_LOG_UNRECOGNIZED
                 offsets:(const NSUInteger *)offsets
               withRange:(NSRange)range
  {
 -	std::vector<RgfxBufferBinding> b(range.length);
 +	std::vector<RgfxBufferBinding> b;
-+	if (!rgfxRangeVector(b, range, __PRETTY_FUNCTION__)) return;
++	if (!rgfxRangeVector(b, range, kRgfxBufferBindingCount, __PRETTY_FUNCTION__)) return;
  	for (NSUInteger i = 0; i < range.length; i++) {
  		b[i].buffer_obj_id = rgfxBinds(_enc, buffers[i]);
  		b[i].offset = offsets[i];
-@@ -4932,7 +4990,8 @@ RGFX_LOG_UNRECOGNIZED
+@@ -4932,7 +4995,8 @@ RGFX_LOG_UNRECOGNIZED
  }
  - (void)setTileTextures:(const id<MTLTexture> __nullable [__nonnull])textures withRange:(NSRange)range
  {
 -	std::vector<RgfxTextureBinding> t(range.length);
 +	std::vector<RgfxTextureBinding> t;
-+	if (!rgfxRangeVector(t, range, __PRETTY_FUNCTION__)) return;
++	if (!rgfxRangeVector(t, range, kRgfxTextureBindingCount, __PRETTY_FUNCTION__)) return;
  	for (NSUInteger i = 0; i < range.length; i++) {
  		t[i].texture_obj_id = rgfxBinds(_enc, textures[i]);
  	}
-@@ -4947,7 +5006,8 @@ RGFX_LOG_UNRECOGNIZED
+@@ -4947,7 +5011,8 @@ RGFX_LOG_UNRECOGNIZED
  }
  - (void)setTileSamplerStates:(const id<MTLSamplerState> __nullable [__nonnull])samplers withRange:(NSRange)range
  {
 -	std::vector<RgfxSamplerBinding> s(range.length);
 +	std::vector<RgfxSamplerBinding> s;
-+	if (!rgfxRangeVector(s, range, __PRETTY_FUNCTION__)) return;
++	if (!rgfxRangeVector(s, range, kRgfxSamplerBindingCount, __PRETTY_FUNCTION__)) return;
  	for (NSUInteger i = 0; i < range.length; i++) {
  		s[i].sampler_obj_id = rgfxNamed(_enc, samplers[i]);
  	}
-@@ -4970,7 +5030,8 @@ RGFX_LOG_UNRECOGNIZED
+@@ -4970,7 +5035,8 @@ RGFX_LOG_UNRECOGNIZED
                  lodMaxClamps:(const float *)lodMaxClamps
                     withRange:(NSRange)range
  {
 -	std::vector<RgfxSamplerLodBinding> s(range.length);
 +	std::vector<RgfxSamplerLodBinding> s;
-+	if (!rgfxRangeVector(s, range, __PRETTY_FUNCTION__)) return;
++	if (!rgfxRangeVector(s, range, kRgfxSamplerBindingCount, __PRETTY_FUNCTION__)) return;
  	for (NSUInteger i = 0; i < range.length; i++) {
  		s[i].sampler_obj_id = rgfxNamed(_enc, samplers[i]);
  		std::memcpy(&s[i].lod_min_clamp_bits, &lodMinClamps[i], 4);
-@@ -5548,7 +5609,8 @@ RGFX_LOG_UNRECOGNIZED
+@@ -5548,7 +5614,8 @@ RGFX_LOG_UNRECOGNIZED
  			RGFX_UNSUPPORTED(kNoMeshes);
  		return;
  	}
 -	std::vector<RgfxBufferBinding> b(range.length);
 +	std::vector<RgfxBufferBinding> b;
-+	if (!rgfxRangeVector(b, range, __PRETTY_FUNCTION__)) return;
++	if (!rgfxRangeVector(b, range, kRgfxBufferBindingCount, __PRETTY_FUNCTION__)) return;
  	for (NSUInteger i = 0; i < range.length; i++) {
  		b[i].buffer_obj_id = rgfxBinds(_enc, buffers[i]);
  		b[i].offset = offsets[i];
-@@ -5604,7 +5666,8 @@ RGFX_LOG_UNRECOGNIZED
+@@ -5604,7 +5671,8 @@ RGFX_LOG_UNRECOGNIZED
  			RGFX_UNSUPPORTED(kNoMeshes);
  		return;
  	}
 -	std::vector<RgfxSamplerLodBinding> b(range.length);
 +	std::vector<RgfxSamplerLodBinding> b;
-+	if (!rgfxRangeVector(b, range, __PRETTY_FUNCTION__)) return;
++	if (!rgfxRangeVector(b, range, kRgfxSamplerBindingCount, __PRETTY_FUNCTION__)) return;
  	for (NSUInteger i = 0; i < range.length; i++) {
  		b[i].sampler_obj_id = rgfxNamed(_enc, samplers[i]);
  		std::memcpy(&b[i].lod_min_clamp_bits, &lodMinClamps[i], 4);
-@@ -5621,7 +5684,8 @@ RGFX_LOG_UNRECOGNIZED
+@@ -5621,7 +5689,8 @@ RGFX_LOG_UNRECOGNIZED
  			RGFX_UNSUPPORTED(kNoMeshes);
  		return;
  	}
 -	std::vector<RgfxSamplerBinding> b(range.length);
 +	std::vector<RgfxSamplerBinding> b;
-+	if (!rgfxRangeVector(b, range, __PRETTY_FUNCTION__)) return;
++	if (!rgfxRangeVector(b, range, kRgfxSamplerBindingCount, __PRETTY_FUNCTION__)) return;
  	for (NSUInteger i = 0; i < range.length; i++)
  		b[i].sampler_obj_id = rgfxNamed(_enc, samplers[i]);
  	_enc->renderSetObjectSamplerStates(range.location, b.empty() ? nullptr : b.data(),
-@@ -5647,7 +5711,8 @@ RGFX_LOG_UNRECOGNIZED
+@@ -5647,7 +5716,8 @@ RGFX_LOG_UNRECOGNIZED
  			RGFX_UNSUPPORTED(kNoMeshes);
  		return;
  	}
 -	std::vector<RgfxTextureBinding> t(range.length);
 +	std::vector<RgfxTextureBinding> t;
-+	if (!rgfxRangeVector(t, range, __PRETTY_FUNCTION__)) return;
++	if (!rgfxRangeVector(t, range, kRgfxTextureBindingCount, __PRETTY_FUNCTION__)) return;
  	for (NSUInteger i = 0; i < range.length; i++) {
  		bool overSurface = false;
  		t[i].texture_obj_id = rgfxBinds(_enc, textures[i], &overSurface);
-@@ -5685,7 +5750,8 @@ RGFX_LOG_UNRECOGNIZED
+@@ -5685,7 +5755,8 @@ RGFX_LOG_UNRECOGNIZED
  			RGFX_UNSUPPORTED(kNoMeshes);
  		return;
  	}
 -	std::vector<RgfxBufferBinding> b(range.length);
 +	std::vector<RgfxBufferBinding> b;
-+	if (!rgfxRangeVector(b, range, __PRETTY_FUNCTION__)) return;
++	if (!rgfxRangeVector(b, range, kRgfxBufferBindingCount, __PRETTY_FUNCTION__)) return;
  	for (NSUInteger i = 0; i < range.length; i++) {
  		b[i].buffer_obj_id = rgfxBinds(_enc, buffers[i]);
  		b[i].offset = offsets[i];
-@@ -5741,7 +5807,8 @@ RGFX_LOG_UNRECOGNIZED
+@@ -5741,7 +5812,8 @@ RGFX_LOG_UNRECOGNIZED
  			RGFX_UNSUPPORTED(kNoMeshes);
  		return;
  	}
 -	std::vector<RgfxSamplerLodBinding> b(range.length);
 +	std::vector<RgfxSamplerLodBinding> b;
-+	if (!rgfxRangeVector(b, range, __PRETTY_FUNCTION__)) return;
++	if (!rgfxRangeVector(b, range, kRgfxSamplerBindingCount, __PRETTY_FUNCTION__)) return;
  	for (NSUInteger i = 0; i < range.length; i++) {
  		b[i].sampler_obj_id = rgfxNamed(_enc, samplers[i]);
  		std::memcpy(&b[i].lod_min_clamp_bits, &lodMinClamps[i], 4);
-@@ -5758,7 +5825,8 @@ RGFX_LOG_UNRECOGNIZED
+@@ -5758,7 +5830,8 @@ RGFX_LOG_UNRECOGNIZED
  			RGFX_UNSUPPORTED(kNoMeshes);
  		return;
  	}
 -	std::vector<RgfxSamplerBinding> b(range.length);
 +	std::vector<RgfxSamplerBinding> b;
-+	if (!rgfxRangeVector(b, range, __PRETTY_FUNCTION__)) return;
++	if (!rgfxRangeVector(b, range, kRgfxSamplerBindingCount, __PRETTY_FUNCTION__)) return;
  	for (NSUInteger i = 0; i < range.length; i++)
  		b[i].sampler_obj_id = rgfxNamed(_enc, samplers[i]);
  	_enc->renderSetMeshSamplerStates(range.location, b.empty() ? nullptr : b.data(),
-@@ -5784,7 +5852,8 @@ RGFX_LOG_UNRECOGNIZED
+@@ -5784,7 +5857,8 @@ RGFX_LOG_UNRECOGNIZED
  			RGFX_UNSUPPORTED(kNoMeshes);
  		return;
  	}
 -	std::vector<RgfxTextureBinding> t(range.length);
 +	std::vector<RgfxTextureBinding> t;
-+	if (!rgfxRangeVector(t, range, __PRETTY_FUNCTION__)) return;
++	if (!rgfxRangeVector(t, range, kRgfxTextureBindingCount, __PRETTY_FUNCTION__)) return;
  	for (NSUInteger i = 0; i < range.length; i++) {
  		bool overSurface = false;
  		t[i].texture_obj_id = rgfxBinds(_enc, textures[i], &overSurface);
-@@ -6297,7 +6366,8 @@ RGFX_LOG_UNRECOGNIZED
+@@ -6297,7 +6371,8 @@ RGFX_LOG_UNRECOGNIZED
             offsets:(const NSUInteger *)offsets
           withRange:(NSRange)range
  {
 -	std::vector<RgfxComputeBufferBinding> b(range.length);
 +	std::vector<RgfxComputeBufferBinding> b;
-+	if (!rgfxRangeVector(b, range, __PRETTY_FUNCTION__)) return;
++	if (!rgfxRangeVector(b, range, kRgfxBufferBindingCount, __PRETTY_FUNCTION__)) return;
  	for (NSUInteger i = 0; i < range.length; i++) {
  		b[i].buffer_obj_id = rgfxBinds(_enc, buffers[i]);
  		b[i].offset = offsets[i];
-@@ -6321,7 +6391,8 @@ RGFX_LOG_UNRECOGNIZED
+@@ -6321,7 +6396,8 @@ RGFX_LOG_UNRECOGNIZED
    attributeStrides:(const NSUInteger *)strides
           withRange:(NSRange)range
  {
 -	std::vector<RgfxComputeBufferStrideBinding> b(range.length);
 +	std::vector<RgfxComputeBufferStrideBinding> b;
-+	if (!rgfxRangeVector(b, range, __PRETTY_FUNCTION__)) return;
++	if (!rgfxRangeVector(b, range, kRgfxBufferBindingCount, __PRETTY_FUNCTION__)) return;
  	for (NSUInteger i = 0; i < range.length; i++) {
  		b[i].buffer_obj_id = rgfxBinds(_enc, buffers[i]);
  		b[i].offset = offsets[i];
-@@ -6345,7 +6416,8 @@ RGFX_LOG_UNRECOGNIZED
+@@ -6345,7 +6421,8 @@ RGFX_LOG_UNRECOGNIZED
  }
  - (void)setTextures:(const id<MTLTexture> __nullable [__nonnull])textures withRange:(NSRange)range
  {
 -	std::vector<RgfxComputeTextureBinding> t(range.length);
 +	std::vector<RgfxComputeTextureBinding> t;
-+	if (!rgfxRangeVector(t, range, __PRETTY_FUNCTION__)) return;
++	if (!rgfxRangeVector(t, range, kRgfxTextureBindingCount, __PRETTY_FUNCTION__)) return;
  	for (NSUInteger i = 0; i < range.length; i++) {
  		bool overSurface = false;
  		t[i].texture_obj_id = rgfxBinds(_enc, textures[i], &overSurface);
-@@ -6362,7 +6434,8 @@ RGFX_LOG_UNRECOGNIZED
+@@ -6362,7 +6439,8 @@ RGFX_LOG_UNRECOGNIZED
  }
  - (void)setSamplerStates:(const id<MTLSamplerState> __nullable [__nonnull])samplers withRange:(NSRange)range
  {
 -	std::vector<RgfxComputeSamplerBinding> s(range.length);
 +	std::vector<RgfxComputeSamplerBinding> s;
-+	if (!rgfxRangeVector(s, range, __PRETTY_FUNCTION__)) return;
++	if (!rgfxRangeVector(s, range, kRgfxSamplerBindingCount, __PRETTY_FUNCTION__)) return;
  	for (NSUInteger i = 0; i < range.length; i++) {
  		s[i].sampler_obj_id = rgfxNamed(_enc, samplers[i]);
  	}
-@@ -6385,7 +6458,8 @@ RGFX_LOG_UNRECOGNIZED
+@@ -6385,7 +6463,8 @@ RGFX_LOG_UNRECOGNIZED
              lodMaxClamps:(const float *)lodMaxClamps
                 withRange:(NSRange)range
  {
 -	std::vector<RgfxComputeSamplerLodBinding> s(range.length);
 +	std::vector<RgfxComputeSamplerLodBinding> s;
-+	if (!rgfxRangeVector(s, range, __PRETTY_FUNCTION__)) return;
++	if (!rgfxRangeVector(s, range, kRgfxSamplerBindingCount, __PRETTY_FUNCTION__)) return;
  	for (NSUInteger i = 0; i < range.length; i++) {
  		s[i].sampler_obj_id = rgfxNamed(_enc, samplers[i]);
  		std::memcpy(&s[i].lod_min_clamp_bits, &lodMinClamps[i], 4);
-@@ -6574,7 +6648,8 @@ RGFX_LOG_UNRECOGNIZED
+@@ -6574,7 +6653,8 @@ RGFX_LOG_UNRECOGNIZED
  {
  	if (range.length == 0)
  		return;
 -	std::vector<RgfxComputeVisibleFunctionTableBinding> t(range.length);
 +	std::vector<RgfxComputeVisibleFunctionTableBinding> t;
-+	if (!rgfxRangeVector(t, range, __PRETTY_FUNCTION__)) return;
++	if (!rgfxRangeVector(t, range, kRgfxBufferBindingCount, __PRETTY_FUNCTION__)) return;
  	for (NSUInteger i = 0; i < range.length; i++)
  		t[i].table_obj_id = rgfxNamed(_enc, visibleFunctionTables[i]);
  	_enc->computeSetVisibleFunctionTables(range.location, t.data(),
+diff --git a/guest/bundle/tests/protocol_tests.mm b/guest/bundle/tests/protocol_tests.mm
+index 32c3f4100926341808137e642c623cef7bb4ed9c..b552b698e8da9f08e140546207937db6019dc408 100644
+--- a/guest/bundle/tests/protocol_tests.mm
++++ b/guest/bundle/tests/protocol_tests.mm
+@@ -1819,7 +1819,7 @@ void test_compute_dispatch_type()
+ }
+ 
+ // A compute encoder binds a visible function table by its id at a buffer index (nil as 0), and a
+-// range of them by theirs, nil among them; an empty range binds nothing.
++// range of them by theirs, nil among them; empty and out-of-table ranges bind nothing.
+ void test_compute_function_table_bindings()
+ {
+ 	QueueFixture fx;
+@@ -1838,6 +1838,14 @@ void test_compute_function_table_bindings()
+ 	id<MTLVisibleFunctionTable> tables[3] = {u, nil, t};
+ 	[e setVisibleFunctionTables:tables withBufferRange:NSMakeRange(4, 3)];
+ 	[e setVisibleFunctionTables:tables withBufferRange:NSMakeRange(9, 0)];
++	id<MTLBuffer> buffers[2] = {nil, nil};
++	NSUInteger offsets[2] = {0, 0};
++	[e setBuffers:buffers offsets:offsets withRange:NSMakeRange(30, 2)];
++	id<MTLTexture> textures[2] = {nil, nil};
++	[e setTextures:textures withRange:NSMakeRange(127, 2)];
++	id<MTLSamplerState> samplers[2] = {nil, nil};
++	[e setSamplerStates:samplers withRange:NSMakeRange(15, 2)];
++	[e setVisibleFunctionTables:tables withBufferRange:NSMakeRange(30, 3)];
+ 	[e setVisibleFunctionTable:nil atBufferIndex:3];
+ 	[e endEncoding];
+ 	[cb commit];
+@@ -1845,12 +1853,17 @@ void test_compute_function_table_bindings()
+ 	std::vector<Op> ops = fx.nextOps(&seqno);
+ 	std::vector<RgfxComputeOpSetVisibleFunctionTable> ones;
+ 	std::vector<const Op *> ranges;
++	size_t rejected = 0;
+ 	for (const Op &op : ops) {
+ 		if (op.tag == RGFX_OP_COMPUTE_SET_VISIBLE_FUNCTION_TABLE)
+ 			ones.push_back(op.as<RgfxComputeOpSetVisibleFunctionTable>());
+ 		else if (op.tag == RGFX_OP_COMPUTE_SET_VISIBLE_FUNCTION_TABLES)
+ 			ranges.push_back(&op);
++		if (op.tag == RGFX_OP_COMPUTE_SET_BUFFERS || op.tag == RGFX_OP_COMPUTE_SET_TEXTURES ||
++		    op.tag == RGFX_OP_COMPUTE_SET_SAMPLER_STATES)
++			rejected++;
+ 	}
++	CHECK(rejected == 0);
+ 	CHECK(ones.size() == 2 && ranges.size() == 1);
+ 	if (ones.size() == 2 && ranges.size() == 1) {
+ 		CHECK(ones[0].table_obj_id == 0x77 && ones[0].index == 3);

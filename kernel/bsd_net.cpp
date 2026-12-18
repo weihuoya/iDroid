@@ -119,9 +119,9 @@ uint32_t host_route_flags(uint32_t addr) {
       fclose(f);
     }
   }
-  // Transport known and cost known (unmetered): the low transport/cost bits of
-  // NetworkLink's network-v4 word.
-  return transport ? (4u | 32u | transport) : 0;
+  // Transport known and cost known: the low transport/cost bits of NetworkLink's
+  // network-v4 word, with cellular conservatively marked metered.
+  return host_transport_flags(transport);
 }
 #endif
 
