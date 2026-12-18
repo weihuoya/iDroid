@@ -131,19 +131,19 @@ class PipeWireEndpoint {
     spa_pod_builder builder = SPA_POD_BUILDER_INIT(buffer, sizeof buffer);
     uint32_t position[2] = {capture ? SPA_AUDIO_CHANNEL_MONO : SPA_AUDIO_CHANNEL_FL,
                             SPA_AUDIO_CHANNEL_FR};
-    const spa_pod* param = spa_pod_builder_add_object(
+    const spa_pod* param = static_cast<const spa_pod*>(spa_pod_builder_add_object(
         &builder, SPA_TYPE_OBJECT_Format, SPA_PARAM_EnumFormat,
-        SPA_FORMAT_MEDIA_TYPE, SPA_POD_Id(SPA_MEDIA_TYPE_audio),
-        SPA_FORMAT_MEDIA_SUBTYPE, SPA_POD_Id(SPA_MEDIA_SUBTYPE_raw),
+        SPA_FORMAT_mediaType, SPA_POD_Id(SPA_MEDIA_TYPE_audio),
+        SPA_FORMAT_mediaSubtype, SPA_POD_Id(SPA_MEDIA_SUBTYPE_raw),
         SPA_FORMAT_AUDIO_format, SPA_POD_Id(SPA_AUDIO_FORMAT_S16_LE),
         SPA_FORMAT_AUDIO_rate, SPA_POD_Int(48000),
         SPA_FORMAT_AUDIO_channels, SPA_POD_Int(capture ? 1 : 2),
         SPA_FORMAT_AUDIO_position, SPA_POD_Array(sizeof(uint32_t), SPA_TYPE_Id,
-                                                 capture ? 1 : 2, position));
+                                                 capture ? 1 : 2, position)));
     const spa_pod* params[] = {param};
+    const auto flags = static_cast<pw_stream_flags>(PW_STREAM_FLAG_AUTOCONNECT | PW_STREAM_FLAG_MAP_BUFFERS);
     const int error = pw_stream_connect(stream_, capture ? PW_DIRECTION_INPUT : PW_DIRECTION_OUTPUT,
-                                        PW_ID_ANY, PW_STREAM_FLAG_AUTOCONNECT | PW_STREAM_FLAG_MAP_BUFFERS,
-                                        params, 1);
+                                        PW_ID_ANY, flags, params, 1);
     if (error != 0 || pw_thread_loop_start(loop_) != 0) return false;
     running_ = true;
     if (!set_active(false)) return false;
@@ -245,20 +245,20 @@ class LinuxPipeWireAudio {
       pw_stream_queue_buffer(self->output_, buffer);
       return;
     }
-    spa_data& data = buffer->buffer->datas[0];
-    if (!data.data || !data.chunk) {
+    spa_data& buffer_data = buffer->buffer->datas[0];
+    if (!buffer_data.data || !buffer_data.chunk) {
       pw_stream_queue_buffer(self->output_, buffer);
       return;
     }
-    size_t size = data.maxsize - data.maxsize % kFrameBytes;
+    size_t size = buffer_data.maxsize - buffer_data.maxsize % kFrameBytes;
     {
       std::lock_guard<std::mutex> hold(self->lock_);
-      self->pcm_.pop(data.data, size);
+      self->pcm_.pop(buffer_data.data, size);
     }
-    pcm16_apply_gain(data.data, size, self->gain_.load(std::memory_order_relaxed));
-    data.chunk->offset = 0;
-    data.chunk->size = size;
-    data.chunk->stride = kFrameBytes;
+    pcm16_apply_gain(buffer_data.data, size, self->gain_.load(std::memory_order_relaxed));
+    buffer_data.chunk->offset = 0;
+    buffer_data.chunk->size = size;
+    buffer_data.chunk->stride = kFrameBytes;
     pw_stream_queue_buffer(self->output_, buffer);
   }
 
@@ -395,10 +395,11 @@ class LinuxPipeWireMic {
       pw_stream_queue_buffer(self->input_, buffer);
       return;
     }
-    spa_data& data = buffer->buffer->datas[0];
-    if (data.data && data.chunk && data.chunk->size) {
+    spa_data& buffer_data = buffer->buffer->datas[0];
+    if (buffer_data.data && buffer_data.chunk && buffer_data.chunk->size) {
       std::lock_guard<std::mutex> hold(self->lock_);
-      self->pcm_.push(data.data, std::min<size_t>(data.chunk->size, data.maxsize));
+      self->pcm_.push(buffer_data.data,
+                      std::min<size_t>(buffer_data.chunk->size, buffer_data.maxsize));
     }
     pw_stream_queue_buffer(self->input_, buffer);
   }
