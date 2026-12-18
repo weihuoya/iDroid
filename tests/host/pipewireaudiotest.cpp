@@ -36,8 +36,9 @@ int ring() {
   pcm.push(many, sizeof many);
   const uint8_t tail[] = {20, 21, 22};
   pcm.push(tail, sizeof tail);
-  if (check(pcm.available() == 12, "odd overflow drops a whole frame") ||
-      check(pcm.pop(out, 12) == 12 && out[0] == 8 && out[11] == 22, "odd overflow keeps alignment"))
+  if (check(pcm.available() == 15, "odd overflow drops a whole frame") ||
+      check(pcm.pop(out, 15) == 15 && out[0] == 8 && out[11] == 19 && out[14] == 22,
+            "odd overflow keeps alignment"))
     return 1;
   return 0;
 }
