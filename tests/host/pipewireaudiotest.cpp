@@ -37,8 +37,10 @@ int ring() {
   const uint8_t tail[] = {20, 21, 22};
   pcm.push(tail, sizeof tail);
   if (check(pcm.available() == 15, "odd overflow drops a whole frame") ||
-      check(pcm.pop(out, 15) == 15 && out[0] == 8 && out[11] == 19 && out[14] == 22,
-            "odd overflow keeps alignment"))
+      check(pcm.pop(out, 16) == 12 && out[0] == 8 && out[11] == 19,
+            "odd overflow keeps whole frames") ||
+      check(pcm.pop(out, 4) == 3 && out[0] == 20 && out[1] == 21 && out[2] == 22 && out[3] == 0,
+            "odd overflow tail and zero fill"))
     return 1;
   return 0;
 }
