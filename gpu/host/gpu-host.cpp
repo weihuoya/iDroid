@@ -20,9 +20,10 @@
 // holds each event a swap names, so it learns the values the GPU gives it and sets it once
 // the swap's surface is off the glass (kEventWait, kEventSignal).
 //
-// With --display the panel's pictures go to the screen as the GPU drew them (display_out.hpp,
-// kernel/display_link.h): the device has a window, an image reader's, and a swap's surface is
-// presented to it (kPresent) by the IOSurface's id, as the framebuffer driver presents one.
+// With --display the panel's pictures go to the screen as the GPU drew them (display_out.hpp on
+// Android, display_out_linux.hpp elsewhere; kernel/display_link.h): the device has a window and
+// a swap's surface is presented to it (kPresent) by the IOSurface's id, as the framebuffer
+// driver presents one.
 //
 // IOSurfaces go in place (surface blocks, the kext's RgfxAcceleratorContexts.cpp and
 // RgfxAcceleratorLocks.cpp): the surfaces' memory is one file of this process's making, the
@@ -100,7 +101,15 @@
 
 #include "control_wait.hpp"
 #include "display_events.hpp"
+#ifdef __ANDROID__
 #include "display_out.hpp"
+#else
+#include "display_out_linux.hpp"
+#include "linux_audio_pipewire.hpp"
+#include "linux_battery.hpp"
+#include "linux_touch.hpp"
+#include "linux_wifi.hpp"
+#endif
 #include "frame_hint.hpp"
 #include "frame_trace.hpp"
 #include "gpu_perf.hpp"
@@ -460,10 +469,30 @@ class Host {
     // The display's window, the image reader's: the library draws what is presented into it.
     RvgWindowConfig window = {};
     window.struct_size = sizeof window;
+#ifndef __ANDROID__
+    RvgWindowCallbacks window_callbacks = {};
+#endif
     if (display) {
       window.mode_width = static_cast<uint16_t>(display->width());
       window.mode_height = static_cast<uint16_t>(display->height());
+#ifdef __ANDROID__
       rvg_android_set_native_window(display->window());
+#else
+      window_callbacks.struct_size = sizeof window_callbacks;
+      window_callbacks.ctx = display;
+      window_callbacks.visible = &DisplayOut::on_visible;
+      window_callbacks.presented = &DisplayOut::on_presented;
+      window_callbacks.refresh = &DisplayOut::on_refresh;
+      window.callbacks = &window_callbacks;
+      display->set_copy_listener([this](uint64_t seqno) {
+        std::lock_guard<std::mutex> hold(present_lock_);
+        auto pending = copies_.find(seqno);
+        if (pending != copies_.end()) {
+          pending->second = CopyState::kDrawn;
+          copy_changed_.notify_all();
+        }
+      });
+#endif
       config.window = &window;
     }
     if (ram_size_) config.memory_map = &ram_map;
@@ -681,8 +710,8 @@ class Host {
                 // command buffers that write its surface, and the one that signals the render's
                 // event (in[3], in[4]), are submitted to the GPU, and its one queue runs the
                 // window's copy after them (reims-vgpu's present.rs, "The frame's signal").
-                // Waiting for the render's event here held every frame for the GPU, the
-                // completion's post and this thread's wake in turn before the copy was even
+                // Waiting for the render's event here held every frame for the GPU,
+                // the completion's post and this thread's wake in turn before the copy was even
                 // queued.
                 if (frame) frame->mark(FrameTrace::Ready);
                 return true;
@@ -3941,6 +3970,9 @@ class Host {
     display_out_->note_presented(swap, not_before_ns);
     const uint64_t seqno = stage.posted(post_present(surface, signal));
     auto pending = copies_.emplace(seqno, CopyState::kPending).first;
+#ifndef __ANDROID__
+    if (display_out_->note_posted(seqno)) pending->second = CopyState::kDrawn;
+#endif
     const int drawn_ms = present_drawn_ms_ + render_ms;
     copy_changed_.wait_for(hold, std::chrono::milliseconds(drawn_ms),
                            [&] { return pending->second != CopyState::kPending; });
@@ -4341,6 +4373,19 @@ static bool parse_wait_ms(const char* text, int* out) {
   return true;
 }
 
+#ifndef __ANDROID__
+// Parses a counter-clockwise rotation in degrees (0, 90, 180 or 270); -1 otherwise.
+static int parse_rotation(const char* text) {
+  if (!text || !*text) return -1;
+  char* end = nullptr;
+  long value = strtol(text, &end, 10);
+  if (!end || *end) return -1;
+  value = ((value % 360) + 360) % 360;
+  if (value % 90 != 0) return -1;
+  return static_cast<int>(value);
+}
+#endif
+
 int main(int argc, char** argv) {
   exit_on_sigterm();
   int arg = 1;
@@ -4350,6 +4395,28 @@ int main(int argc, char** argv) {
   uint32_t mode_width = 1170, mode_height = 2532;
   uint64_t surface_ram_mib = 1024;
   int present_wait_ms = 0;
+#ifndef __ANDROID__
+  const char* battery_socket = nullptr;
+  const char* audio_socket = nullptr;
+  const char* volume_socket = nullptr;
+  const char* mic_dir = nullptr;
+  const char* mic_control = nullptr;
+  const char* wifi_socket = nullptr;
+  const char* wifi_device = nullptr;
+  int panel_port = 27042;
+  const char* touch_device = nullptr;
+  const char* touch_control = nullptr;
+  int touch_transform = 270;
+  int display_rotation = 0;
+  if (const char* env = getenv("IDROID_TOUCH_CONTROL")) {
+    if (*env) touch_control = env;
+  }
+  bool display_rotation_set = false;
+  if (const char* env = getenv("REIMS_VGPU_WINDOW_ROTATION")) {
+    const int parsed = parse_rotation(env);
+    if (parsed >= 0) display_rotation = parsed;
+  }
+#endif
   for (; arg < argc && argv[arg][0] == '-'; arg++) {
     if (!strcmp(argv[arg], "-v")) {
       g_verbose = true;
@@ -4394,6 +4461,37 @@ int main(int argc, char** argv) {
       g_frame_hint = false;
     } else if (!strcmp(argv[arg], "--no-guest-work-hint")) {
       g_guest_work_hint = false;
+#ifndef __ANDROID__
+    } else if (!strcmp(argv[arg], "--battery-socket") && arg + 1 < argc) {
+      battery_socket = argv[++arg];
+    } else if (!strcmp(argv[arg], "--audio-socket") && arg + 1 < argc) {
+      audio_socket = argv[++arg];
+    } else if (!strcmp(argv[arg], "--volume-socket") && arg + 1 < argc) {
+      volume_socket = argv[++arg];
+    } else if (!strcmp(argv[arg], "--mic-dir") && arg + 1 < argc) {
+      mic_dir = argv[++arg];
+    } else if (!strcmp(argv[arg], "--mic-control") && arg + 1 < argc) {
+      mic_control = argv[++arg];
+    } else if (!strcmp(argv[arg], "--wifi-socket") && arg + 1 < argc) {
+      wifi_socket = argv[++arg];
+    } else if (!strcmp(argv[arg], "--wifi-device") && arg + 1 < argc) {
+      wifi_device = argv[++arg];
+    } else if (!strcmp(argv[arg], "--panel-port") && arg + 1 < argc) {
+      panel_port = atoi(argv[++arg]);
+    } else if (!strcmp(argv[arg], "--touch-device") && arg + 1 < argc) {
+      touch_device = argv[++arg];
+    } else if (!strcmp(argv[arg], "--touch-control") && arg + 1 < argc) {
+      touch_control = argv[++arg];
+    } else if (!strcmp(argv[arg], "--touch-transform") && arg + 1 < argc) {
+      touch_transform = atoi(argv[++arg]);
+    } else if (!strcmp(argv[arg], "--rotation") && arg + 1 < argc) {
+      display_rotation = parse_rotation(argv[++arg]);
+      if (display_rotation < 0) {
+        fprintf(stderr, "gpu-host: --rotation takes 0, 90, 180 or 270 degrees\n");
+        return 2;
+      }
+      display_rotation_set = true;
+#endif
     } else {
       break;
     }
@@ -4424,9 +4522,35 @@ int main(int argc, char** argv) {
             "  --present-wait-ms MS  how long a present waits for its picture before it goes on without it:\n"
             "                   default 50 (250 for PanVK); IDROID_PRESENT_WAIT_MS overrides the default\n"
             "  --display RELAY  the panel's pictures go to the app as the GPU's buffers; RELAY is the\n"
-            "                   command that runs the display link's relay as the app's user\n");
+            "                   command that runs the display link's relay as the app's user\n"
+#ifndef __ANDROID__
+            "  --battery-socket PATH  feed ikernel's battery link from this host's sysfs battery\n"
+            "  --audio-socket PATH  play ikernel's speaker link through the default PipeWire sink\n"
+            "  --volume-socket PATH  apply the guest's volume to PipeWire playback\n"
+            "  --mic-dir DIR    capture the default PipeWire source when the guest asks; DIR holds\n"
+            "                   the private mic-pcm.fifo and mic-demand.fifo\n"
+            "  --mic-control PATH  capture only while this file holds \"1\" (default: --touch-control)\n"
+            "  --wifi-socket PATH   feed ikernel's Wi-Fi link from this host's wireless interface\n"
+            "  --wifi-device NAME   wireless interface (default: the first wlan interface)\n"
+            "  --panel-port N   forward the touchscreen over ikernel's panel link at TCP port N\n"
+            "                   (default 27042; 0 disables)\n"
+            "  --touch-device PATH  evdev touchscreen (default: the Goodix touchscreen)\n"
+            "  --touch-control PATH  grab the touchscreen only while this file holds \"1\"\n"
+            "                   (default: always grab; IDROID_TOUCH_CONTROL sets the path)\n"
+            "  --touch-transform DEG  rotation in degrees for touches (default 270)\n"
+            "  --rotation DEG   rotate the display counter-clockwise by 0, 90, 180 or 270 degrees,\n"
+            "                   with its touches and the guest's orientation (default 0)\n"
+#endif
+            );
     return 2;
   }
+#ifndef __ANDROID__
+  if (display_rotation_set) {
+    char value[16];
+    snprintf(value, sizeof value, "%d", display_rotation);
+    setenv("REIMS_VGPU_WINDOW_ROTATION", value, 1);
+  }
+#endif
   if (present_wait_ms <= 0) {
     const char* env = getenv("IDROID_PRESENT_WAIT_MS");
     if (env && *env && !parse_wait_ms(env, &present_wait_ms)) {
@@ -4472,6 +4596,30 @@ int main(int argc, char** argv) {
   start_binder_pool();
   static Host host;
   static DisplayOut display(say);
+#ifndef __ANDROID__
+  if (battery_socket && *battery_socket) {
+    auto* link = new LinuxBatteryLink(say, battery_socket);
+    link->start();
+  }
+  if (wifi_socket && *wifi_socket) {
+    auto* link = new LinuxWifiLink(say, wifi_socket, wifi_device ? wifi_device : "");
+    link->start();
+  }
+  if (audio_socket && *audio_socket) {
+    auto* link = new LinuxPipeWireAudio(say, audio_socket, volume_socket ? volume_socket : "");
+    link->start();
+  }
+  if (mic_dir && *mic_dir) {
+    const char* control = mic_control ? mic_control : touch_control;
+    auto* link = new LinuxPipeWireMic(say, mic_dir, control ? control : "");
+    link->start();
+  }
+  if (panel_port > 0) {
+    auto* touch = new LinuxTouchLink(say, panel_port, touch_device ? touch_device : "", touch_transform,
+                                     display_rotation, touch_control ? touch_control : "");
+    touch->start();
+  }
+#endif
   host.set_present_drawn_ms(present_wait_ms);
   if (relay && !display.start(mode_width, mode_height, relay)) relay = nullptr;
   if (!host.start(relay ? &display : nullptr, surface_ram_mib << 20)) return 1;

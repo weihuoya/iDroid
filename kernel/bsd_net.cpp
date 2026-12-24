@@ -76,11 +76,70 @@ uint32_t dns_scope_id(const char* zone) {
 
 namespace { bool dns_publisher_alive(); }
 
+#ifndef __ANDROID__
+namespace {
+uint32_t default_host_ifindex();
+}
+
+// A plain Linux host has no NetworkLink publishing network-v4. Take the transport bits
+// from the host interface that owns the active source address so NECP and
+// SIOCGIFFUNCTIONALTYPE classify the path (e.g. Wi-Fi for NWSystemPathMonitor).
+uint32_t host_route_flags(uint32_t addr) {
+  const uint32_t hif = default_host_ifindex();
+  char name[IF_NAMESIZE];
+  if (hif <= 1 || !if_indextoname(hif, name)) return 0;
+  bool owned = false;
+  ifaddrs* list = nullptr;
+  if (getifaddrs(&list) == 0 && list) {
+    for (ifaddrs* it = list; it; it = it->ifa_next) {
+      if (!it->ifa_name || strcmp(it->ifa_name, name) || !it->ifa_addr ||
+          it->ifa_addr->sa_family != AF_INET)
+        continue;
+      if (reinterpret_cast<sockaddr_in*>(it->ifa_addr)->sin_addr.s_addr == addr) {
+        owned = true;
+        break;
+      }
+    }
+    freeifaddrs(list);
+  }
+  if (!owned) return 0;
+  auto exists = [&](const char* leaf) {
+    char file[160];
+    snprintf(file, sizeof file, "/sys/class/net/%s/%s", name, leaf);
+    return access(file, F_OK) == 0;
+  };
+  uint32_t transport = 0;
+  if (exists("wireless") || exists("phy80211")) {
+    transport = 2;  // Wi-Fi
+  } else if (!strncmp(name, "wwan", 4) || !strncmp(name, "rmnet", 5) ||
+             !strncmp(name, "ccmni", 5) || !strncmp(name, "pdp", 3)) {
+    transport = 8;  // cellular
+  } else {
+    char file[160];
+    snprintf(file, sizeof file, "/sys/class/net/%s/type", name);
+    FILE* f = fopen(file, "r");
+    unsigned type = 0;
+    if (f) {
+      if (fscanf(f, "%u", &type) == 1 && type == 1) transport = 16;  // ARPHRD_ETHER: wired
+      fclose(f);
+    }
+  }
+  // Transport known and cost known: the low transport/cost bits of NetworkLink's
+  // network-v4 word, with cellular conservatively marked metered.
+  return host_transport_flags(transport);
+}
+#endif
+
 // Android publishes LinkProperties independently of the socket's route.
 // During a handover, never take another source's gateway or transport.
 NetworkRoute network_route() {
   NetworkRoute route{net_ipv4_source()};
-  if (!route.addr || !dns_publisher_alive()) return route;
+  if (!route.addr || !dns_publisher_alive()) {
+#ifndef __ANDROID__
+    if (route.addr) route.flags = host_route_flags(route.addr);
+#endif
+    return route;
+  }
   char file[path::kMax + 32];
   int flen = snprintf(file, sizeof file, "%s/../network-v4", path::root());
   if (flen < 0 || static_cast<size_t>(flen) >= sizeof file) return route;

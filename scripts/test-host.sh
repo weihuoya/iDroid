@@ -41,6 +41,10 @@ PREBUILT_TESTS="
   waittest
 "
 
+LINUX_HOST_TESTS="
+  pipewireaudiotest
+"
+
 HOST_TESTS="
   machotest
   loaderheadertest
@@ -53,6 +57,7 @@ HOST_TESTS="
   waittest
   rlimittest
   socktest
+  linuxbatterytest
   netiftest
   stattest
   xattrtest
@@ -151,7 +156,7 @@ have_prebuilt_tests() {
 
 chmod_host_tests() {
   set --
-  for t in $HOST_TESTS locktest; do
+  for t in $HOST_TESTS $LINUX_HOST_TESTS locktest; do
     set -- "$@" "build/host/$t"
   done
   chmod 755 "$@"
@@ -228,6 +233,7 @@ if [ -x "$CXX" ]; then
                           tests/host/proccredtest.cpp "$OBJ/proc.o" "$OBJ/cred.o" "$OBJ/shm.o" "$OBJ/counter.o"
   link_test fdtest         tests/host/fdtest.cpp "$OBJ/bsd_fd.o" "$OBJ/darwin.o" "$OBJ/path.o"
   link_test socktest       -Wl,--wrap=unlink,--wrap=fopen tests/host/socktest.cpp "$OBJ/bsd_net.o" "$OBJ/shm.o" "$OBJ/counter.o" "$OBJ/darwin.o"
+  link_test linuxbatterytest tests/host/linuxbatterytest.cpp
   link_test netiftest      tests/host/netiftest.cpp kernel/bsd_if.cpp "$OBJ/device_id.o" "$OBJ/darwin.o"
   link_test stattest       tests/host/stattest.cpp "$OBJ/darwin.o" "$OBJ/path.o"
   link_test xattrtest      tests/host/xattrtest.cpp "$OBJ/darwin.o" "$OBJ/path.o"
@@ -358,6 +364,17 @@ if [ "$TARGET" = local ] && [ ! -x build/host/memobjsparsetest ]; then
   "${CXX_HOST:-c++}" -std=gnu++20 -O2 -fno-exceptions -fno-rtti -pthread \
     -ffunction-sections -fdata-sections -Wl,--gc-sections \
     tests/host/memobjsparsetest.cpp kernel/shm.cpp kernel/counter.cpp -o build/host/memobjsparsetest
+fi
+# The Linux battery client reconnects even when its report has not changed.
+if [ "$TARGET" = local ] && [ ! -x build/host/linuxbatterytest ]; then
+  "${CXX_HOST:-c++}" -std=gnu++20 -O2 -fno-exceptions -fno-rtti -pthread \
+    tests/host/linuxbatterytest.cpp -o build/host/linuxbatterytest
+fi
+# PipeWire's PCM queue and sample conversion need no running audio server.
+if [ "$TARGET" = local ] && [ ! -x build/host/pipewireaudiotest ]; then
+  "${CXX_HOST:-c++}" -std=gnu++17 -O2 -Wall -Wextra -Werror -pthread \
+    tests/host/pipewireaudiotest.cpp $(pkg-config --cflags --libs libpipewire-0.3) \
+    -o build/host/pipewireaudiotest
 fi
 # The route serializer uses the arm64 trap headers; run it with the native host tests.
 if [ "$TARGET" = local ] && [ ! -x build/host/netiftest ]; then
@@ -745,6 +762,9 @@ if [ "$TARGET" = local ]; then
   . scripts/device.sh
   chmod_host_tests
   for t in $HOST_TESTS; do
+    "build/host/$t"
+  done
+  for t in $LINUX_HOST_TESTS; do
     "build/host/$t"
   done
   build/host/workqtest

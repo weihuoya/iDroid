@@ -49,3 +49,7 @@ bundle-resolve-OpenGL-ES-s-multisampled-drawables-la.patch
 Android-give-the-Vulkan-platform-a-pipeline-answers-.patch
 test-model-single-sample-2D-render-attachments-in-th.patch
 Keep-both-XR10-surface-planes-for-reads-with-write-u.patch
+bundle-a-withRange-selector-s-range-is-carried-only-.patch
+bundle-initLimits-fills-the-limits-table-where-the-d.patch
+Display-rotate-the-window-s-picture-by-REIMS_VGPU_WI.patch
+Report-window-display-state-to-hosts.patch

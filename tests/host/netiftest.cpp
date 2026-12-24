@@ -31,6 +31,18 @@ Sys net_mib(const int*, unsigned, uint64_t, uint64_t);
 }
 int main() {
   using namespace idroid::trap;
+  NetworkRoute transport;
+  transport.flags = host_transport_flags(2);
+  if (transport.flags != (4u | 32u | 2u) || transport.expensive() || transport.functional_type() != 3)
+    return 4;
+  transport.flags = host_transport_flags(8);
+  if (transport.flags != (4u | 32u | 64u | 8u) || !transport.expensive() ||
+      transport.functional_type() != 5)
+    return 5;
+  transport.flags = host_transport_flags(16);
+  if (transport.expensive() || transport.functional_type() != 2 || host_transport_flags(0) != 0)
+    return 6;
+
   fixture.addr = 1; fixture.mask = 0xffffff; fixture.published = true; fixture.flags = 0x0864;
   const int name[] = {4,17,0,2,1,0};
   unsigned char bytes[512] = {};

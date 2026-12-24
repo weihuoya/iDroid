@@ -1,0 +1,650 @@
+From 0000000000000000000000000000000000000000 Mon Sep 17 00:00:00 2001
+From: zhangwei <zwdreams@gmail.com>
+Date: Sun, 20 Dec 2026 17:20:17 +0800
+Subject: [PATCH] Report window display state to hosts
+
+Expose visibility, refresh periods and presented frames through the C window callback table so hosts can pace presents and report shown frames without inventing timestamps. Keep the original callback table size as v1 so older hosts need no change.
+
+Verified: cargo test -p reims-vgpu-c window::tests (5 passed); cargo test -p reims-vgpu-window (221 library tests passed); cargo xtask header --check.
+
+Upstream-Status: Pending
+Signed-off-by: zhangwei <zwdreams@gmail.com>
+---
+ crates/reims-vgpu-c/include/reims_vgpu.h      | 30 +++++++--
+ crates/reims-vgpu-c/src/window.rs             | 58 ++++++++++++++--
+ crates/reims-vgpu-c/src/window/tests.rs       | 37 +++++++++++
+ crates/reims-vgpu-window/features.md          |  5 ++
+ crates/reims-vgpu-window/src/config.rs        | 30 +++++++--
+ crates/reims-vgpu-window/src/handle.rs        | 66 +++++++++++++++++++
+ crates/reims-vgpu-window/src/lib.rs           |  4 +-
+ .../reims-vgpu-window/src/native/android.rs   |  3 +
+ .../src/native/macos/input.rs                 |  3 +-
+ .../src/native/macos/render.rs                |  3 +
+ .../src/native/sdl_thread/render.rs           |  3 +
+ .../src/native/sdl_thread/sdl.rs              |  2 +-
+ crates/reims-vgpu-window/src/present.rs       |  8 +++
+ crates/reims-vgpu-window/src/sdl/shell.rs     |  2 +-
+ crates/reims-vgpu/src/lib.rs                  |  4 +-
+ docs/api.md                                   | 22 ++++---
+ 16 files changed, 246 insertions(+), 34 deletions(-)
+
+diff --git a/crates/reims-vgpu-c/include/reims_vgpu.h b/crates/reims-vgpu-c/include/reims_vgpu.h
+index 75b04f8b8dee3c1faf8f77c0728f58ade5cf79f2..b44518645896a815f529021709dfada34666b417 100644
+--- a/crates/reims-vgpu-c/include/reims_vgpu.h
++++ b/crates/reims-vgpu-c/include/reims_vgpu.h
+@@ -708,6 +708,21 @@ typedef struct {
+ // `wheel`.
+ typedef void (*RvgWindowScrollFn)(void *ctx, const RvgWindowScroll *scroll);
+ 
++// `visible(ctx, visible)`: the window became visible to the person, or was hidden, minimized or
++// occluded. Thread, and what it may call: as RvgWindowPointerFn.
++typedef void (*RvgWindowVisibleFn)(void *ctx, bool visible);
++
++// `presented(ctx)`: a window frame was drawn and presented. It carries no swap or presentation
++// timestamp: a host that associates it with a guest present uses its own ordering and clock.
++// Thread: the window's render thread (`reims-vgpu.window`). It must not block: the next frame
++// waits for it. May call: every function of this header.
++typedef void (*RvgWindowPresentedFn)(void *ctx);
++
++// `refresh(ctx, period_ns)`: the window screen's refresh period in nanoseconds, 0 where unknown.
++// Thread: the window's UI thread or the display's thread that reports a screen change. It must
++// not block. May call: every function of this header.
++typedef void (*RvgWindowRefreshFn)(void *ctx, uint64_t period_ns);
++
+ // A window's callbacks.
+ typedef struct {
+   // sizeof(RvgWindowCallbacks) as the host was compiled.
+@@ -721,6 +736,9 @@ typedef struct {
+   RvgWindowKeyFn key;
+   RvgWindowCloseFn close;
+   RvgWindowScrollFn scroll;
++  RvgWindowVisibleFn visible;
++  RvgWindowPresentedFn presented;
++  RvgWindowRefreshFn refresh;
+ } RvgWindowCallbacks;
+ 
+ // The graphics device's window (RvgGraphicsDeviceConfig's `window`).
+@@ -1073,10 +1091,14 @@ const char *rvg_status_message(RvgStatus status);
+ // `a_native_window` is NULL or a live ANativeWindow.
+ void rvg_android_set_native_window(void *a_native_window);
+ 
+-/* Switch the active Android display to a live ANativeWindow of the same size.
+- * Call outside the render thread. True means the old swapchain and Vulkan surface
+- * have been destroyed and the old reader may be deleted. Keep the new reader
+- * alive while the display uses it. False means the display did not take the window. */
++// Replaces the active Android display's native window on its render thread. A true
++// result means the old swapchain and Vulkan surface are gone. The host keeps the
++// new reader alive while in use. On other hosts or without an active display,
++// returns false.
++//
++// # Safety
++// `a_native_window` is a live ANativeWindow on Android. Call on a host thread
++// outside the renderer.
+ bool rvg_android_replace_native_window(void *a_native_window);
+ 
+ // A new Bluetooth device, as the controller comes out of power-on, linked to the Bluetooth
+diff --git a/crates/reims-vgpu-c/src/window.rs b/crates/reims-vgpu-c/src/window.rs
+index 8ad0cfa30ccaeb165feb141031e3e3fac1d964ef..6a84fb37e93fac4999a21725e0e981d8e5bda6ef 100644
+--- a/crates/reims-vgpu-c/src/window.rs
++++ b/crates/reims-vgpu-c/src/window.rs
+@@ -1,9 +1,10 @@
+ //! Windows: [`RvgWindowConfig`] and [`RvgWindowCallbacks`], the graphics device's display's own
+ //! window (`RvgGraphicsDeviceConfig.window`).
+ //!
+-//! A window's callbacks run one at a time across every window of the process: on macOS on the
+-//! process's main thread, where AppKit runs, and on Linux on the library's thread
+-//! `reims-vgpu.ui`. Each calls the host's function under `ffi::host_call`.
++//! A window's input and visibility callbacks run one at a time across every window of the process:
++//! on macOS on the process's main thread, where AppKit runs, and on Linux on the library's thread
++//! `reims-vgpu.ui`. A frame callback runs on the window's render thread. Each calls the host's
++//! function under `ffi::host_call`.
+ //!
+ //! On Android the window is the host's own, which it gives the library
+ //! (`rvg_android_set_native_window`), and no callback of a window's is called.
+@@ -12,8 +13,8 @@ use std::ffi::c_void;
+ use std::sync::Arc;
+ 
+ use reims_vgpu::{
+-    CloseFn, KeyFn, MomentumPhase, PointerFn, ScrollEvent, ScrollFn, ScrollPhase, Shape, WheelFn,
+-    WindowCallbacks, WindowConfig,
++    CloseFn, KeyFn, MomentumPhase, PointerFn, PresentedFn, RefreshFn, ScrollEvent, ScrollFn,
++    ScrollPhase, Shape, VisibleFn, WheelFn, WindowCallbacks, WindowConfig,
+ };
+ 
+ use crate::ffi;
+@@ -90,6 +91,21 @@ pub type RvgWindowKeyFn =
+ /// nothing and asks nothing, and Quit is ignored.
+ pub type RvgWindowCloseFn = Option<unsafe extern "C-unwind" fn(ctx: *mut c_void)>;
+ 
++/// `visible(ctx, visible)`: the window became visible to the person, or was hidden, minimized or
++/// occluded. Thread, and what it may call: as RvgWindowPointerFn.
++pub type RvgWindowVisibleFn = Option<unsafe extern "C-unwind" fn(ctx: *mut c_void, visible: bool)>;
++
++/// `presented(ctx)`: a window frame was drawn and presented. It carries no swap or presentation
++/// timestamp: a host that associates it with a guest present uses its own ordering and clock.
++/// Thread: the window's render thread (`reims-vgpu.window`). It must not block: the next frame
++/// waits for it. May call: every function of this header.
++pub type RvgWindowPresentedFn = Option<unsafe extern "C-unwind" fn(ctx: *mut c_void)>;
++
++/// `refresh(ctx, period_ns)`: the window screen's refresh period in nanoseconds, 0 where unknown.
++/// Thread: the window's UI thread or the display's thread that reports a screen change. It must
++/// not block. May call: every function of this header.
++pub type RvgWindowRefreshFn = Option<unsafe extern "C-unwind" fn(ctx: *mut c_void, period_ns: u64)>;
++
+ /// In an RvgWindowScroll's `phase`: the event is in no gesture (a notched wheel, a device that
+ /// reports no phases, or momentum scrolling).
+ pub const RVG_WINDOW_SCROLL_PHASE_NONE: u32 = 0;
+@@ -182,10 +198,16 @@ pub struct RvgWindowCallbacks {
+     pub key: RvgWindowKeyFn,
+     pub close: RvgWindowCloseFn,
+     pub scroll: RvgWindowScrollFn,
++    pub visible: RvgWindowVisibleFn,
++    pub presented: RvgWindowPresentedFn,
++    pub refresh: RvgWindowRefreshFn,
+ }
+ 
+ // SAFETY: repr(C), a u32 first; a pointer and optional function pointers.
+-unsafe impl HostStruct for RvgWindowCallbacks {}
++unsafe impl HostStruct for RvgWindowCallbacks {
++    /// The first version ends at `scroll`.
++    const V1_SIZE: usize = std::mem::offset_of!(RvgWindowCallbacks, visible);
++}
+ 
+ /// `phase`'s RVG_WINDOW_SCROLL_PHASE_*.
+ fn phase_value(phase: ScrollPhase) -> u32 {
+@@ -341,6 +363,30 @@ pub(crate) fn window_callbacks(t: &Arc<Table>, c: &RvgWindowCallbacks) -> Window
+             });
+             c
+         }),
++        visible: c.visible.map(|f| {
++            let t = t.clone();
++            let c: VisibleFn = Arc::new(move |visible| {
++                // SAFETY: the host's function over its ctx.
++                ffi::host_call("visible", || unsafe { f(t.ctx(), visible) });
++            });
++            c
++        }),
++        presented: c.presented.map(|f| {
++            let t = t.clone();
++            let c: PresentedFn = Arc::new(move || {
++                // SAFETY: the host's function over its ctx.
++                ffi::host_call("presented", || unsafe { f(t.ctx()) });
++            });
++            c
++        }),
++        refresh: c.refresh.map(|f| {
++            let t = t.clone();
++            let c: RefreshFn = Arc::new(move |period_ns| {
++                // SAFETY: the host's function over its ctx.
++                ffi::host_call("refresh", || unsafe { f(t.ctx(), period_ns) });
++            });
++            c
++        }),
+         // The C API's host has no guest desktop to carry a drag past the window's edge across, nor
+         // a guest's mouse to drive: the library gives a graphics device's own windows theirs.
+         beyond: None,
+diff --git a/crates/reims-vgpu-c/src/window/tests.rs b/crates/reims-vgpu-c/src/window/tests.rs
+index 677080e170f87e3cca12ec176d8d2b0e597b0fd9..c84e93bf9cef74be9a3279554242d77ebca609a0 100644
+--- a/crates/reims-vgpu-c/src/window/tests.rs
++++ b/crates/reims-vgpu-c/src/window/tests.rs
+@@ -42,6 +42,15 @@ unsafe extern "C-unwind" fn t_key(ctx: *mut c_void, usage: u16, down: bool) {
+ unsafe extern "C-unwind" fn t_close(ctx: *mut c_void) {
+     Rec::push(ctx, "close".to_owned());
+ }
++unsafe extern "C-unwind" fn t_visible(ctx: *mut c_void, visible: bool) {
++    Rec::push(ctx, format!("visible {visible}"));
++}
++unsafe extern "C-unwind" fn t_presented(ctx: *mut c_void) {
++    Rec::push(ctx, "presented".to_owned());
++}
++unsafe extern "C-unwind" fn t_refresh(ctx: *mut c_void, period_ns: u64) {
++    Rec::push(ctx, format!("refresh {period_ns}"));
++}
+ unsafe extern "C-unwind" fn t_scroll(ctx: *mut c_void, scroll: *const RvgWindowScroll) {
+     // SAFETY: the library's event, live for the call.
+     let s = unsafe { &*scroll };
+@@ -64,6 +73,9 @@ fn window_table(rec: &Arc<Rec>) -> RvgWindowCallbacks {
+         key: Some(t_key),
+         close: Some(t_close),
+         scroll: Some(t_scroll),
++        visible: Some(t_visible),
++        presented: Some(t_presented),
++        refresh: Some(t_refresh),
+     }
+ }
+ 
+@@ -157,6 +169,9 @@ fn window_callbacks_forward() {
+         MomentumPhase::Changed,
+         (1, -2),
+     ));
++    (cb.visible.unwrap())(true);
++    (cb.presented.unwrap())();
++    (cb.refresh.unwrap())(16_666_667);
+     assert_eq!(
+         rec.lines(),
+         [
+@@ -168,6 +183,9 @@ fn window_callbacks_forward() {
+             "scroll 28 bytes 1536,-256 phase 2 momentum 0 notches 0,0",
+             "scroll 28 bytes 0,0 phase 4 momentum 0 notches 0,0",
+             "scroll 28 bytes 10240,0 phase 0 momentum 2 notches 1,-2",
++            "visible true",
++            "presented",
++            "refresh 16666667",
+         ]
+     );
+     let none = RvgWindowCallbacks {
+@@ -176,11 +194,30 @@ fn window_callbacks_forward() {
+         key: None,
+         close: None,
+         scroll: None,
++        visible: None,
++        presented: None,
++        refresh: None,
+         ..window_table(&rec)
+     };
+     let cb = window_callbacks(&t, &none);
+     assert!(cb.pointer.is_none() && cb.wheel.is_none() && cb.key.is_none());
+     assert!(cb.close.is_none() && cb.scroll.is_none());
++    assert!(cb.visible.is_none() && cb.presented.is_none() && cb.refresh.is_none());
++}
++
++/// A callback table from before the display callbacks keeps the original size and reads their
++/// fields as absent.
++#[test]
++fn display_callbacks_are_absent_from_a_v1_table() {
++    let rec = Rec::new();
++    let mut old = window_table(&rec);
++    old.struct_size = RvgWindowCallbacks::V1_SIZE as u32;
++    // SAFETY: `old` starts with its size and is readable in full.
++    let old = unsafe { sized::read_or_zero(&old) }.unwrap();
++    let t = Table::new(rec.ctx(), None);
++    let cb = window_callbacks(&t, &old);
++    assert!(cb.visible.is_none() && cb.presented.is_none() && cb.refresh.is_none());
++    assert!(cb.pointer.is_some() && cb.scroll.is_some());
+ }
+ 
+ /// Each phase is its RVG_WINDOW_SCROLL_PHASE_* and each momentum its
+diff --git a/crates/reims-vgpu-window/features.md b/crates/reims-vgpu-window/features.md
+index 6c10345daa4d5865b94db18907d1c3f2a09d2a5d..31fbb679140243e74a74b7dac39e56085ddbe8f9 100644
+--- a/crates/reims-vgpu-window/features.md
++++ b/crates/reims-vgpu-window/features.md
+@@ -180,6 +180,11 @@ Unset or unparsable values give the defaults below.
+   the window draws the guest's picture again on its own, 8 ms later and once
+   more 100 ms after that, over a swapchain and a surface made again.
+   `test: present::a_frame_that_did_not_show_is_drawn_again_with_none_asked_for`
++- The host can follow the window's visibility, each presented frame and the screen's refresh period
++  through its display callbacks. A callback table from before them keeps its original size and has
++  all three absent. `test: handle::display_callbacks_carry_visibility_frames_and_refresh`,
++  `test: reims-vgpu-c::window::tests::window_callbacks_forward`,
++  `test: reims-vgpu-c::window::tests::display_callbacks_are_absent_from_a_v1_table`
+ - Each guest frame is drawn as it arrives, up to the screen's refresh rate
+   (120 Hz on ProMotion). `manual`
+ - Until the guest's desktop first shows through its GPU driver, and after it
+diff --git a/crates/reims-vgpu-window/src/config.rs b/crates/reims-vgpu-window/src/config.rs
+index b2750eb630f91bbc2d8bbc076833815006a1155b..42aab1c56c8ef447c277d9c7f19474017c88d890 100644
+--- a/crates/reims-vgpu-window/src/config.rs
++++ b/crates/reims-vgpu-window/src/config.rs
+@@ -1,12 +1,13 @@
+ //! What a host gives a display's window: its flags and the callbacks that carry the window's
+-//! input to the host.
++//! input and display state to the host.
+ //!
+-//! Every callback runs on the window's UI thread, one at a time across every window of the
+-//! process, in the order the events arrived. On macOS that is the process's main thread, the one
+-//! AppKit runs on; none may block there: the main thread is the host's too (QEMU's parks there in
+-//! its run loop), and a callback that waits for something the host's main thread would do never
+-//! returns. On Linux it is the library's own `reims-vgpu.ui`, where SDL runs: a callback that
+-//! blocks holds every window's events and their changes, until it returns.
++//! Every input and visibility callback runs on the window's UI thread, one at a time across every
++//! window of the process, in the order the events arrived. On macOS that is the process's main
++//! thread, the one AppKit runs on; none may block there: the main thread is the host's too (QEMU's
++//! parks there in its run loop), and a callback that waits for something the host's main thread
++//! would do never returns. On Linux it is the library's own `reims-vgpu.ui`, where SDL runs: a
++//! callback that blocks holds every window's events and their changes, until it returns. A frame
++//! callback runs on the window's render thread and must not block it either.
+ 
+ use std::sync::Arc;
+ 
+@@ -90,6 +91,12 @@ pub type KeyFn = Arc<dyn Fn(u16, bool) + Send + Sync>;
+ /// The person closed the window, or chose Quit, and chose Turn Off at the question the window asks
+ /// first (`crate::close`): the host ends the VM.
+ pub type CloseFn = Arc<dyn Fn() + Send + Sync>;
++/// Whether the window is visible to the person. Runs on the window's UI thread.
++pub type VisibleFn = Arc<dyn Fn(bool) + Send + Sync>;
++/// A window frame was drawn and presented. Runs on the window's render thread.
++pub type PresentedFn = Arc<dyn Fn() + Send + Sync>;
++/// The window screen's refresh period in nanoseconds, 0 where unknown.
++pub type RefreshFn = Arc<dyn Fn(u64) + Send + Sync>;
+ 
+ /// Where a drag in a window goes past its image's edges: onto the guest's other
+ /// displays, as the guest arranges them, through their own windows' pointers
+@@ -221,6 +228,12 @@ pub struct WindowCallbacks {
+     /// ([`crate::game`]). Without it, the pointer stays the host's absolute one. Taken by the SDL
+     /// window on Linux and Windows and by the macOS window.
+     pub motion: Option<Arc<dyn PointerMotion>>,
++    /// The window became visible or hidden.
++    pub visible: Option<VisibleFn>,
++    /// A frame was drawn and presented.
++    pub presented: Option<PresentedFn>,
++    /// The window's screen or its refresh rate changed.
++    pub refresh: Option<RefreshFn>,
+ }
+ 
+ impl std::fmt::Debug for WindowCallbacks {
+@@ -233,6 +246,9 @@ impl std::fmt::Debug for WindowCallbacks {
+             .field("scroll", &self.scroll.is_some())
+             .field("beyond", &self.beyond.is_some())
+             .field("motion", &self.motion.is_some())
++            .field("visible", &self.visible.is_some())
++            .field("presented", &self.presented.is_some())
++            .field("refresh", &self.refresh.is_some())
+             .finish()
+     }
+ }
+diff --git a/crates/reims-vgpu-window/src/handle.rs b/crates/reims-vgpu-window/src/handle.rs
+index 7d3ee9a49e352314b1d4061215f94f5f5bc32c67..ee148c6d95aa35dc1a03e53c6b376c1c28be6c84 100644
+--- a/crates/reims-vgpu-window/src/handle.rs
++++ b/crates/reims-vgpu-window/src/handle.rs
+@@ -127,6 +127,15 @@ impl From<PixelRect> for ImagePlace {
+ /// a passed-through mouse is followed from its first move once the host's pointer rests.
+ pub(crate) const POINTER_LEADS_FOR: Duration = Duration::from_secs(1);
+ 
++/// A refresh rate in hertz as its period in nanoseconds, 0 where the rate is unknown.
++fn refresh_period_ns(hz: f64) -> u64 {
++    if hz.is_finite() && hz > 0.0 {
++        (1_000_000_000.0 / hz).round() as u64
++    } else {
++        0
++    }
++}
++
+ /// The guest's side of the window, as the display's callbacks last reported it.
+ #[derive(Clone, Debug, Default)]
+ pub(crate) struct GuestState {
+@@ -429,6 +438,28 @@ impl Window {
+         self.shown.store(true, Ordering::Release);
+     }
+ 
++    /// Whether the window is visible, from the UI thread.
++    pub(crate) fn set_visible(&self, visible: bool) {
++        self.surface.set_visible(visible);
++        if let Some(callback) = self.callbacks().and_then(|callbacks| callbacks.visible) {
++            callback(visible);
++        }
++    }
++
++    /// A frame was drawn and presented, from the render thread.
++    pub(crate) fn presented(&self) {
++        if let Some(callback) = self.callbacks().and_then(|callbacks| callbacks.presented) {
++            callback();
++        }
++    }
++
++    /// The window screen's refresh rate, 0 where unknown.
++    fn tell_refresh(&self, hz: f64) {
++        if let Some(callback) = self.callbacks().and_then(|callbacks| callbacks.refresh) {
++            callback(refresh_period_ns(hz));
++        }
++    }
++
+     /// The display offers the guest `width` by `height` first: the window opens sized for it
+     /// until the guest sets a mode. It sizes a window that has opened already for nothing.
+     pub fn offered_mode(&self, width: u16, height: u16) {
+@@ -642,6 +673,12 @@ impl Window {
+         }
+         *on = screen;
+         drop(on);
++        self.tell_refresh(
++            self.on
++                .lock()
++                .as_ref()
++                .map_or(0.0, |screen| screen.refresh_hz),
++        );
+         let told = self.screen_told.lock().clone();
+         if let Some(told) = told {
+             told();
+@@ -665,6 +702,8 @@ impl Window {
+         if on.is_none() {
+             self.surface
+                 .set_refresh(pace::refresh_of(f64::from(mhz) / 1000.0));
++            drop(on);
++            self.tell_refresh(f64::from(mhz) / 1000.0);
+         }
+     }
+ }
+@@ -1113,4 +1152,31 @@ mod tests {
+         window.pointer_from_beyond(2, 500, 1920, 1080, 0);
+         assert_eq!(sent.lock().len(), 1, "nothing after the end");
+     }
++
++    /// Visibility, frames and the screen's refresh period reach the display callbacks.
++    #[test]
++    fn display_callbacks_carry_visibility_frames_and_refresh() {
++        let sent = Arc::new(Mutex::new(Vec::new()));
++        let mut config = WindowConfig::default();
++        config.callbacks.visible = Some({
++            let sent = Arc::clone(&sent);
++            Arc::new(move |visible| sent.lock().push(format!("visible {visible}")))
++        });
++        config.callbacks.presented = Some({
++            let sent = Arc::clone(&sent);
++            Arc::new(move || sent.lock().push("presented".to_owned()))
++        });
++        config.callbacks.refresh = Some({
++            let sent = Arc::clone(&sent);
++            Arc::new(move |period| sent.lock().push(format!("refresh {period}")))
++        });
++        let window = Window::new(config, 0, title(0));
++        window.set_visible(true);
++        window.presented();
++        window.screen_refresh(60_000);
++        assert_eq!(
++            *sent.lock(),
++            ["visible true", "presented", "refresh 16666667"]
++        );
++    }
+ }
+diff --git a/crates/reims-vgpu-window/src/lib.rs b/crates/reims-vgpu-window/src/lib.rs
+index e75f1d56e049057e0f76f6e5124b1b5f5f66328b..c2b5adf3cd3fce7b345b01c29789cf3ab855c65b 100644
+--- a/crates/reims-vgpu-window/src/lib.rs
++++ b/crates/reims-vgpu-window/src/lib.rs
+@@ -106,8 +106,8 @@ pub mod shape_checks {
+ pub use close::vm_saving;
+ pub use config::{
+     BUTTON_EXTRA, BUTTON_LEFT, BUTTON_MIDDLE, BUTTON_RIGHT, BUTTON_SIDE, CloseFn, GuestScroll,
+-    KeyFn, Landed, MomentumPhase, PointerBeyond, PointerFn, PointerMotion, ScrollEvent, ScrollFn,
+-    ScrollPhase, WheelFn, WindowCallbacks, WindowConfig,
++    KeyFn, Landed, MomentumPhase, PointerBeyond, PointerFn, PointerMotion, PresentedFn, RefreshFn,
++    ScrollEvent, ScrollFn, ScrollPhase, VisibleFn, WheelFn, WindowCallbacks, WindowConfig,
+ };
+ pub use handle::{DrawnCursor, DrawnOverlay, FrameSink, Glyph, ImagePlace, PixelRect, Window};
+ pub use keys::{guest_resumed, guest_started};
+diff --git a/crates/reims-vgpu-window/src/native/android.rs b/crates/reims-vgpu-window/src/native/android.rs
+index 2490ac74fecfecdf6dc2867ac44633f4b04c9c0d..d2eb8259ac920fa1b2dff90de2e00c4aa71e83d4 100644
+--- a/crates/reims-vgpu-window/src/native/android.rs
++++ b/crates/reims-vgpu-window/src/native/android.rs
+@@ -381,6 +381,9 @@ fn run(window: &Window, mut native: NativeWindow) {
+             None,
+             None,
+         );
++        if presenting.take_presented() {
++            window.presented();
++        }
+         if presenting.shown() {
+             window.set_shown();
+         }
+diff --git a/crates/reims-vgpu-window/src/native/macos/input.rs b/crates/reims-vgpu-window/src/native/macos/input.rs
+index 10d7f3040d8bd2bd83957efe1815d4cfab733298..c5592bfb3bb107e31a70f0a1866cd291b8a9c1df 100644
+--- a/crates/reims-vgpu-window/src/native/macos/input.rs
++++ b/crates/reims-vgpu-window/src/native/macos/input.rs
+@@ -2154,8 +2154,7 @@ mod tests {
+                     e.dy, e.dx, e.phase, e.momentum, e.notches
+                 ));
+             })),
+-            beyond: None,
+-            motion: None,
++            ..WindowCallbacks::default()
+         };
+         call_host(&callbacks, pointer(3, 4, BUTTON_RIGHT));
+         call_host(&callbacks, ToHost::Wheel { dy: -1, dx: 2 });
+diff --git a/crates/reims-vgpu-window/src/native/macos/render.rs b/crates/reims-vgpu-window/src/native/macos/render.rs
+index 4db89813c3364139fd85137363fc86471a3e0a98..bc25f82551d6bd9b19ac0c48570ecbdceaa6c408 100644
+--- a/crates/reims-vgpu-window/src/native/macos/render.rs
++++ b/crates/reims-vgpu-window/src/native/macos/render.rs
+@@ -359,6 +359,9 @@ fn run(window: &Window) {
+             None,
+         );
+         retry = again.map(|wait| (work.layout, wait));
++        if presenting.take_presented() {
++            window.presented();
++        }
+         if presenting.shown() {
+             window.set_shown();
+         }
+diff --git a/crates/reims-vgpu-window/src/native/sdl_thread/render.rs b/crates/reims-vgpu-window/src/native/sdl_thread/render.rs
+index 384bd9ce3644ca6fd208f63f53ddee7c5290e9aa..4ec35b0907156cfc2d7cc46f66019d83b751bb80 100644
+--- a/crates/reims-vgpu-window/src/native/sdl_thread/render.rs
++++ b/crates/reims-vgpu-window/src/native/sdl_thread/render.rs
+@@ -476,6 +476,9 @@ fn run(window: &Window) {
+         );
+         retry = again.map(|wait| (work, wait));
+         look = looked(&mut presenting, surface);
++        if presenting.take_presented() {
++            window.presented();
++        }
+         if presenting.shown() {
+             window.set_shown();
+         }
+diff --git a/crates/reims-vgpu-window/src/native/sdl_thread/sdl.rs b/crates/reims-vgpu-window/src/native/sdl_thread/sdl.rs
+index d59fdcca70ca6d636857ebf18c8ab3b08fd034c6..c164af723c5cec82c03bbe68a0b5662f0e2a6eed 100644
+--- a/crates/reims-vgpu-window/src/native/sdl_thread/sdl.rs
++++ b/crates/reims-vgpu-window/src/native/sdl_thread/sdl.rs
+@@ -355,7 +355,7 @@ pub(super) fn open_for(
+     #[cfg(target_os = "windows")]
+     let full_screen = unsafe { super::super::windows::FullScreenMark::of(sdl, window.title()) };
+     window.surface().set_target(Target(sdl));
+-    window.surface().set_visible(true);
++    window.set_visible(true);
+     log::debug!(
+         target: "reims_vgpu_window",
+         "window {:?} on screen {}",
+diff --git a/crates/reims-vgpu-window/src/present.rs b/crates/reims-vgpu-window/src/present.rs
+index a82fe6d6d94c6005c82ae998ef5a65d021c103cc..c16c013e8025b6f699228f7edeefe7b4cf6baa8d 100644
+--- a/crates/reims-vgpu-window/src/present.rs
++++ b/crates/reims-vgpu-window/src/present.rs
+@@ -195,6 +195,8 @@ pub(crate) struct Presenting {
+     /// Its device was lost after a frame, which the person is not told of yet
+     /// ([`Presenting::take_loss`]).
+     loss: bool,
++    /// A frame was presented since the last take.
++    presented: bool,
+ }
+ 
+ /// What the host is told of a window, once, on stderr (`crate::told`): the first of its first
+@@ -243,6 +245,11 @@ impl Presenting {
+         self.told == Some(Told::Shown)
+     }
+ 
++    /// Whether a frame was presented since the last take.
++    pub(crate) fn take_presented(&mut self) -> bool {
++        std::mem::take(&mut self.presented)
++    }
++
+     /// The window stays as it is, drawing no more, for `why`: where it presented no frame, the
+     /// host is told it stays empty, and where it showed, that it draws no more.
+     fn end(&mut self, why: &str) {
+@@ -308,6 +315,7 @@ impl Presenting {
+         }
+         let presenter = self.presenter.as_mut()?;
+         let drawn = presenter.draw(drawable, scale, place, cursor, overlay);
++        self.presented |= drawn == Drawn::Presented;
+         if drawn == Drawn::Presented && self.told.is_none() {
+             self.told = Some(Told::Shown);
+             told::shown(self.display);
+diff --git a/crates/reims-vgpu-window/src/sdl/shell.rs b/crates/reims-vgpu-window/src/sdl/shell.rs
+index aefd71826bf886e1ce14c7405aff6f41cd5aa9d3..86403093676993b89dd41cc65ba13c59a6b15e3b 100644
+--- a/crates/reims-vgpu-window/src/sdl/shell.rs
++++ b/crates/reims-vgpu-window/src/sdl/shell.rs
+@@ -366,7 +366,7 @@ pub(crate) fn batch_over() {
+             if let Some(shown) = shell.shown.take()
+                 && !shell.closed
+             {
+-                shell.window.surface().set_visible(shown);
++                shell.window.set_visible(shown);
+             }
+         }
+     });
+diff --git a/crates/reims-vgpu/src/lib.rs b/crates/reims-vgpu/src/lib.rs
+index 62322f0566e34ef0f8ebc8874b527bd2d452715e..6c6a3b51fa6a6aa56dbf88c8cd36806f3048bef3 100644
+--- a/crates/reims-vgpu/src/lib.rs
++++ b/crates/reims-vgpu/src/lib.rs
+@@ -75,6 +75,6 @@ pub use reims_vgpu_window::replace_native_window as replace_android_native_windo
+ pub use reims_vgpu_window::set_native_window as set_android_native_window;
+ pub use reims_vgpu_window::{
+     BUTTON_EXTRA, BUTTON_LEFT, BUTTON_MIDDLE, BUTTON_RIGHT, BUTTON_SIDE, CloseFn, KeyFn,
+-    MomentumPhase, PointerFn, ScrollEvent, ScrollFn, ScrollPhase, WheelFn, WindowCallbacks,
+-    WindowConfig,
++    MomentumPhase, PointerFn, PresentedFn, RefreshFn, ScrollEvent, ScrollFn, ScrollPhase, VisibleFn,
++    WheelFn, WindowCallbacks, WindowConfig,
+ };
+diff --git a/docs/api.md b/docs/api.md
+index 86affb0e5d5187bf2225724f97f9f3946d2acc8c..f6b0f7a365b398d931d2fb34052800ad18cd490d 100644
+--- a/docs/api.md
++++ b/docs/api.md
+@@ -78,7 +78,9 @@ Every struct the host fills in, and every struct the library hands out, starts w
+   - a `struct_size` above the library's is accepted when every byte past the library's size is
+     zero, and is `RVG_ERR_UNSUPPORTED` otherwise. A host built against a newer header then works
+     with an older library as long as it leaves the new fields at zero.
+-  - `RvgWindowCallbacks` is at its first version. `RvgWindowConfig` is at its second: it added
++  - `RvgWindowCallbacks` is at its second: it added `visible`, `presented` and `refresh`; a host
++    built before them, whose `struct_size` ends at `scroll`, has no display callbacks.
++    `RvgWindowConfig` is at its second: it added
+     `ratio_width` and `ratio_height`, the shape the window keeps, in the first version's padding
+     after `mode_height`, so its size is unchanged, and a host built before them, which zeroes the
+     struct, has windows that resize freely. A ratio whose step is more than
+@@ -199,7 +201,7 @@ hot-unplug, and their RAM is a shared mapping, which KSM does not merge.
+ | `raise_interrupt` | `rvg_status_message` and the `rvg_graphics_device_*` functions, except the release of its own device |
+ | `route_doorbell`, `route_doorbell_page` | nothing |
+ | `cursor_glyph`, `cursor_show`, `cursor_move` and their `_at` forms | every function: the library never waits for the display thread |
+-| a window callback (`pointer`, `wheel`, `key`, `close`, `scroll`) | every function; it must not block (section 5) |
++| a window callback (`pointer`, `wheel`, `key`, `close`, `scroll`, `visible`, `presented`, `refresh`) | every function; it must not block (section 5) |
+ | a `destroy` | nothing |
+ 
+ ### Deaths
+@@ -594,7 +596,7 @@ Objective-C.
+ | the Wi-Fi device | `RVG_WIRELESS_PCI_VENDOR_ID` 0x14e4, `RVG_WIRELESS_PCI_CLASS` 0x28000, `RVG_WIRELESS_PCI_BAR_REGISTERS` 0, `RVG_WIRELESS_REGISTERS_SIZE` 32 KiB, `RVG_WIRELESS_PCI_BAR_MEMORY` 2, `RVG_WIRELESS_MEMORY_SIZE` 4 MiB, `RVG_WIRELESS_CONFIG_WINDOW_A` 0x80 and `_B` 0x70, `RVG_WIRELESS_CONFIG_METHOD_ARGC` 0xe8, `_ARGS` 0xec, `_RET` 0xf8, `_NAME` 0xfc and `_MAX_ARGS` 3; `RvgWirelessDeviceConfig`, `RvgWirelessCallbacks` and its function types; `rvg_wireless_device_create`, `_release`, `_mmio_read`, `_mmio_write`, `_config_write`, `_reset`, `_write_counts` |
+ | the Bluetooth device | `RVG_BLUETOOTH_PCI_VENDOR_ID` 0x8086, `_PCI_DEVICE_ID` 0x6a8, `_PCI_CLASS` 0x78000, `RVG_BLUETOOTH_CONFIG_METHOD_ARGC` 0xe8, `_ARGS` 0xec, `_RET` 0xf8, `_NAME` 0xfc and `_MAX_ARGS` 3, `RVG_BLUETOOTH_MAX_PENDING` 64 KiB; `RvgBluetoothDeviceConfig`, `RvgBluetoothCallbacks`, `RvgBluetoothBytesWaitingFn`; `rvg_bluetooth_device_create`, `_release`, `_write`, `_read`, `_pending`, `_config_write`, `_reset`, `_write_counts` |
+ | the device | `RvgGraphicsDeviceConfig`, `RvgGuestArch`, `RvgGraphicsCallbacks` and its function types, `RvgCursorGlyph`, `RvgDisplayCoord`, `RvgDisplayFrame`, `RvgMemoryMap`, `RvgMemoryRange`, `RvgMemoryRangeFile`; `rvg_graphics_device_create`, `_release`, `_region`, `_mmio_read`, `_mmio_write_taking`, `_doorbell_write`, `_set_doorbell`, `_reset`, `_read_display`, `_cursor_position`, `_read_display_at`, `_display_frame_at`, `_cursor_position_at`, `_pool_added`, `_pool_removed`, `_pool_range`, `_scanouts`, `_scanouts_open`, `_set_display_connected`; `rvg_display_frame_release` |
+-| its windows | `RvgWindowConfig`, `RvgWindowCallbacks`, `RvgWindowPointerFn`, `RvgWindowWheelFn`, `RvgWindowKeyFn`, `RvgWindowCloseFn`, `RvgWindowScrollFn`, `RvgWindowScroll`; no function of their own but `rvg_android_set_native_window`, which on Android gives the library the host's `ANativeWindow` that display 0's window draws into, before the device is made, and does nothing on any other OS: `RvgGraphicsDeviceConfig.window` carries display 0's, and `display_windows` those of displays 1 and up |
++| its windows | `RvgWindowConfig`, `RvgWindowCallbacks`, `RvgWindowPointerFn`, `RvgWindowWheelFn`, `RvgWindowKeyFn`, `RvgWindowCloseFn`, `RvgWindowScrollFn`, `RvgWindowScroll`, `RvgWindowVisibleFn`, `RvgWindowPresentedFn`, `RvgWindowRefreshFn`; no function of their own but `rvg_android_set_native_window`, which on Android gives the library the host's `ANativeWindow` that display 0's window draws into, before the device is made, and does nothing on any other OS: `RvgGraphicsDeviceConfig.window` carries display 0's, and `display_windows` those of displays 1 and up |
+ 
+ ### Windows forms
+ 
+@@ -744,7 +746,8 @@ returns. The library logs through the `log` crate; a Rust host installs its own
+ | `pool_remove` | the device's pool thread, `reims-vgpu.graphics-pool`, before it gives the piece's block back to its block source, with no lock of the library's held; never inside a call of the host's; it must not wait for a lock the host holds while it calls the device | nothing | once a piece, after its `pool_add`; not called once the release has closed the pool, at its start; a call the pool thread began before that may still be running, and the release waits for it; the host answers with `rvg_graphics_device_pool_removed` once the piece is out of the guest's address space and no thread of its own touches it, and the device gives the block back, which the source may free, only then |
+ | `scanout_written` | a display's refresh thread, `reims-vgpu.graphics-refresh` (display 0's) and `reims-vgpu.graphics-refresh-<i>` (display i's from 1), at a refresh while the display's window shows its scanout, with no lock of the library's held; never inside a call of the host's; it must not block, since the display's `VBLANK` follows it (QEMU answers from its main loop's last take of the log, and queues the next) | nothing: the displays' threads may call at once, each for its own display | one ask a refresh, each watch's asks after its start and before its end (`length` 0); none once the release has ended the device's threads ("The scanout's watch", section 1) |
+ | `write`, `read` (a snapshot's, `RvgSnapshotWriteFn` and `RvgSnapshotReadFn`) | the host's own, inside `rvg_graphics_device_snapshot_save` and `rvg_graphics_device_snapshot_load`, with no lock of the library's held that a callback waits for; they may block | the call | the snapshot's bytes from the first to the last; none after one that returned false |
+-| a window's `pointer`, `wheel`, `key`, `close`, `scroll` | on macOS the process's main thread, where AppKit runs; on Linux and Windows the library's thread `reims-vgpu.ui`; never inside a call of the host's | every window callback of the process: one at a time | the order the events arrived; `wheel` and `scroll` are not called for scrolling the guest's own devices take (an x86-64 guest whose kext has its mouse up, from its start to its next reset), which the device sends the guest instead, at 10 points a line where the window reports lines (Linux, Windows) |
++| a window's `pointer`, `wheel`, `key`, `close`, `scroll`, `visible`, `refresh` | on macOS the process's main thread, where AppKit runs; on Linux and Windows the library's thread `reims-vgpu.ui`; never inside a call of the host's (`refresh` may also arrive on the display thread that reports a screen change) | every window callback of the process: one at a time | the order the events arrived; `wheel` and `scroll` are not called for scrolling the guest's own devices take (an x86-64 guest whose kext has its mouse up, from its start to its next reset), which the device sends the guest instead, at 10 points a line where the window reports lines (Linux, Windows) |
++| a window's `presented` | the window's render thread, `reims-vgpu.window`, after its frame was drawn and presented | each window's frames in their order | one call per presented frame; it carries no swap or presentation timestamp |
+ | `bytes_waiting` (the Bluetooth device's) | the device's link thread, `reims-vgpu.bluetooth-arbiter`, while the device is linked to the Bluetooth sharing arbiter, after it queued bytes from the arbiter for the guest; never inside a call of the host's, and with no lock of the library's held that a function of the device takes. It calls none of the device's functions, and waits for no lock the host holds while it calls them: the device's power-on (`rvg_bluetooth_device_reset`, and a call of BTRS through `rvg_bluetooth_device_config_write`) and its release wait for the link's thread. QEMU's schedules a bottom half, which reads the bytes on its main loop, and calls nothing else | nothing: one link's thread at a time per device | after the bytes it tells of are queued; none once the release has let the link go |
+ | `dma_read`, `dma_write`, `set_interrupt` (the Wi-Fi device's) | the host's own thread, inside `rvg_wireless_device_mmio_write`, and for `set_interrupt` also inside `rvg_wireless_device_reset`, with the device's lock held: in QEMU the vCPU thread that wrote the register, under the BQL, and for a reset the thread that resets the machine, under the BQL. The device has no thread of its own, so they never arrive outside those calls. They must not call any `rvg_wireless_device_*` function of the same device | the device's lock: one at a time per device | the order of the guest's ring items and doorbells; each completion's `dma_write` before the `set_interrupt` that tells the guest of it |
+ | `destroy` (each table) | the Wi-Fi device's and the Bluetooth device's: inside their release, on the releasing thread, the Bluetooth device's after its link's thread ended, or in a refused create; the graphics device's: once its threads have ended, after their last callback, possibly on one of them after the release has returned; the window's: once the release has closed the window, on the releasing thread or, while a window callback runs, the window's thread once it returns; either, on the caller's thread, in a refused create | nothing | once, after every call of its table |
+@@ -807,11 +810,12 @@ BQL, and may call any function; the next display callback waits behind it.
+ 
+ ### The main thread
+ 
+-A window's callbacks run one at a time across every window of the process, in the order the events
+-arrived, and never inside a call of the host's: on macOS on the process's main thread, where AppKit
+-runs, and on Linux and Windows on the library's own thread `reims-vgpu.ui`. On Linux and Windows
+-nothing of the library runs on or waits for the process's main thread, and what follows about the
+-run loop and the application is macOS's.
++A window's input and visibility callbacks run one at a time across every window of the process, in
++the order the events arrived, and never inside a call of the host's: on macOS on the process's main
++thread, where AppKit runs, and on Linux and Windows on the library's own thread `reims-vgpu.ui`.
++Its `presented` callback runs on its render thread and likewise must not block. On Linux and
++Windows nothing of the library runs on or waits for the process's main thread, and what follows
++about the run loop and the application is macOS's.
+ - **They must not block.** Until one returns, no window of the process takes input or redraws its
+   frame. The main thread is the host's too: QEMU parks it in its run loop, and a callback that waits
+   for something that thread would do never returns. QEMU's queue their event for its BQL and return.

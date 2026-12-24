@@ -31,5 +31,13 @@ struct NetworkRoute {
     }
   }
 };
+
+// A plain Linux host has no NetworkCapabilities metered bit. Keep the usual Wi-Fi/wired
+// default, but treat cellular as metered rather than always reporting it as free to use.
+inline uint32_t host_transport_flags(uint32_t transport) {
+  if (!transport) return 0;
+  return 4u | 32u | transport | (transport == 8 ? 64u : 0u);
+}
+
 NetworkRoute network_route();
 }  // namespace idroid::trap
