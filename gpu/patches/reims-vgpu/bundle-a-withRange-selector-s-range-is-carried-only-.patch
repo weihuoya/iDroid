@@ -1,0 +1,193 @@
+From 0000000000000000000000000000000000000000 Mon Sep 17 00:00:00 2001
+From: zhangwei <zwdreams@gmail.com>
+Date: Fri, 11 Dec 2026 12:47:02 +0800
+Subject: [PATCH] bundle: a withRange selector's range is carried only where
+ its tables do
+
+Metal's own encoders refuse a range past their stage's table. A guest's framework handing a
+device a range it trusts would end the process at the element vector's length error, or at
+its allocation: 27 withRange setters sized a vector from the caller's range directly. A range
+over 1 Mi elements, or one whose location plus length leaves uint32, binds nothing, as Metal's
+refusal binds nothing, and logs the call, the range, and the process's memory and available
+memory where the allocation itself failed. The successful Rocknix run never hit this; it stays
+as the diagnostic and safety net docs/rocknix-gpu-status.md describes.
+
+iDroid: 7622e6a
+Upstream-Status: Pending
+Signed-off-by: zhangwei <zwdreams@gmail.com>
+---
+ guest/bundle/src/RgfxCommandObjects.mm | 65 +++++++++++++++++++++++---
+ guest/bundle/tests/protocol_tests.mm   | 15 +++++-
+ 2 files changed, 73 insertions(+), 7 deletions(-)
+
+diff --git a/guest/bundle/src/RgfxCommandObjects.mm b/guest/bundle/src/RgfxCommandObjects.mm
+index 501112f45663dda5e428566d1bc79a6bd913048e..1c2a81a2320e830fbad21a2963c5e99fcc874672 100644
+--- a/guest/bundle/src/RgfxCommandObjects.mm
++++ b/guest/bundle/src/RgfxCommandObjects.mm
+@@ -63,10 +63,13 @@
+ #include <atomic>
+ #include <cstring>
+ #include <deque>
++#include <exception>
++#include <mach/mach.h>
+ #include <mach/mach_time.h>
+ #include <memory>
+ #include <mutex>
+ #include <os/lock.h>
++#include <os/proc.h>
+ #include <vector>
+ 
+ // The GPU time of the process's command buffers completed and not yet handed to the kext, in
+@@ -431,10 +434,55 @@ __attribute__((always_inline)) inline void rgfxSetBuffer(RgfxEncoder *enc, uint1
+ 	enc->setBindings(op, index, &e, 1);
+ }
+ 
++static constexpr NSUInteger kRgfxBufferBindingCount = 31;
++static constexpr NSUInteger kRgfxTextureBindingCount = 128;
++static constexpr NSUInteger kRgfxSamplerBindingCount = 16;
++
++template <typename T>
++static bool rgfxRangeVector(std::vector<T> &v, NSRange range, NSUInteger capacity,
++                            const char *method)
++{
++	if (range.length == 0)
++		return true;
++	if (range.length > (1u << 20) || range.location > capacity ||
++	    range.length > capacity - range.location)
++	{
++		os_log_error(rgfxLog(),
++		             "RGFX: %s: range location=%llu length=%llu, not carried",
++		             method, (unsigned long long)range.location,
++		             (unsigned long long)range.length);
++		return false;
++	}
++	try {
++		v.resize(range.length);
++	} catch (const std::exception &e) {
++#if TARGET_OS_IPHONE
++		const uint64_t available = os_proc_available_memory();
++#else
++		const uint64_t available = 0;
++#endif
++		mach_task_basic_info_data_t info = {};
++		mach_msg_type_number_t count = MACH_TASK_BASIC_INFO_COUNT;
++		uint64_t resident = 0;
++		if (task_info(mach_task_self(), MACH_TASK_BASIC_INFO,
++		              reinterpret_cast<task_info_t>(&info), &count) == KERN_SUCCESS)
++			resident = info.resident_size;
++		os_log_error(rgfxLog(),
++		             "RGFX: %s: range location=%llu length=%llu resident=%llu available=%llu: "
++		             "%s, not carried",
++		             method, (unsigned long long)range.location,
++		             (unsigned long long)range.length, (unsigned long long)resident,
++		             (unsigned long long)available, e.what());
++		return false;
++	}
++	return true;
++}
++
+ void rgfxSetBuffers(RgfxEncoder *enc, uint16_t op, const id<MTLBuffer> *buffers,
+                     const NSUInteger *offsets, NSRange range)
+ {
+-	std::vector<RgfxBufferBinding> b(range.length);
++	std::vector<RgfxBufferBinding> b;
++	if (!rgfxRangeVector(b, range, kRgfxBufferBindingCount, __PRETTY_FUNCTION__)) return;
+ 	for (NSUInteger i = 0; i < range.length; i++) {
+ 		b[i].buffer_obj_id = rgfxBinds(enc, buffers[i]);
+ 		b[i].offset = offsets[i];
+@@ -445,7 +493,8 @@ void rgfxSetBuffers(RgfxEncoder *enc, uint16_t op, const id<MTLBuffer> *buffers,
+ void rgfxSetStridedBuffers(RgfxEncoder *enc, uint16_t op, const id<MTLBuffer> *buffers,
+                            const NSUInteger *offsets, const NSUInteger *strides, NSRange range)
+ {
+-	std::vector<RgfxBufferStrideBinding> b(range.length);
++	std::vector<RgfxBufferStrideBinding> b;
++	if (!rgfxRangeVector(b, range, kRgfxBufferBindingCount, __PRETTY_FUNCTION__)) return;
+ 	for (NSUInteger i = 0; i < range.length; i++) {
+ 		b[i].buffer_obj_id = rgfxBinds(enc, buffers[i]);
+ 		b[i].offset = offsets[i];
+@@ -470,7 +519,8 @@ __attribute__((always_inline)) inline void rgfxSetTexture(RgfxEncoder *enc, uint
+ void rgfxSetTextures(RgfxEncoder *enc, uint16_t op, RgfxSurfaceBindings *surfaces,
+                      const id<MTLTexture> *textures, NSRange range)
+ {
+-	std::vector<RgfxTextureBinding> t(range.length);
++	std::vector<RgfxTextureBinding> t;
++	if (!rgfxRangeVector(t, range, kRgfxTextureBindingCount, __PRETTY_FUNCTION__)) return;
+ 	for (NSUInteger i = 0; i < range.length; i++) {
+ 		bool overSurface = false;
+ 		t[i].texture_obj_id = rgfxBinds(enc, textures[i], &overSurface);
+@@ -492,7 +542,8 @@ __attribute__((always_inline)) inline void rgfxSetSampler(RgfxEncoder *enc, uint
+ void rgfxSetSamplers(RgfxEncoder *enc, uint16_t op, const id<MTLSamplerState> *samplers,
+                      NSRange range)
+ {
+-	std::vector<RgfxSamplerBinding> s(range.length);
++	std::vector<RgfxSamplerBinding> s;
++	if (!rgfxRangeVector(s, range, kRgfxSamplerBindingCount, __PRETTY_FUNCTION__)) return;
+ 	for (NSUInteger i = 0; i < range.length; i++)
+ 		s[i].sampler_obj_id = rgfxNamed(enc, samplers[i]);
+ 	enc->setBindings(op, range.location, s.data(), static_cast<uint32_t>(range.length));
+@@ -514,7 +565,8 @@ __attribute__((always_inline)) inline void rgfxSetClampedSampler(RgfxEncoder *en
+ void rgfxSetClampedSamplers(RgfxEncoder *enc, uint16_t op, const id<MTLSamplerState> *samplers,
+                             const float *lodMinClamps, const float *lodMaxClamps, NSRange range)
+ {
+-	std::vector<RgfxSamplerLodBinding> s(range.length);
++	std::vector<RgfxSamplerLodBinding> s;
++	if (!rgfxRangeVector(s, range, kRgfxSamplerBindingCount, __PRETTY_FUNCTION__)) return;
+ 	for (NSUInteger i = 0; i < range.length; i++) {
+ 		s[i].sampler_obj_id = rgfxNamed(enc, samplers[i]);
+ 		std::memcpy(&s[i].lod_min_clamp_bits, &lodMinClamps[i], 4);
+@@ -7168,7 +7220,8 @@ RGFX_ANSWERS(MTLDispatchType, dispatchType, _dispatchType)
+ {
+ 	if (range.length == 0)
+ 		return;
+-	std::vector<RgfxComputeVisibleFunctionTableBinding> t(range.length);
++	std::vector<RgfxComputeVisibleFunctionTableBinding> t;
++	if (!rgfxRangeVector(t, range, kRgfxBufferBindingCount, __PRETTY_FUNCTION__)) return;
+ 	for (NSUInteger i = 0; i < range.length; i++)
+ 		t[i].table_obj_id = rgfxNamed(_enc, visibleFunctionTables[i]);
+ 	_enc->setBindings(RGFX_OP_COMPUTE_SET_VISIBLE_FUNCTION_TABLES, range.location, t.data(),
+diff --git a/guest/bundle/tests/protocol_tests.mm b/guest/bundle/tests/protocol_tests.mm
+index 699e835c34ed552168cdd02dad9709fabd97900c..35731f97b32c24de92dbf94582c96748399bedac 100644
+--- a/guest/bundle/tests/protocol_tests.mm
++++ b/guest/bundle/tests/protocol_tests.mm
+@@ -2863,7 +2863,7 @@ void test_compute_dispatch_type()
+ }
+ 
+ // A compute encoder binds a visible function table by its id at a buffer index (nil as 0), and a
+-// range of them by theirs, nil among them; an empty range binds nothing.
++// range of them by theirs, nil among them; empty and out-of-table ranges bind nothing.
+ void test_compute_function_table_bindings()
+ {
+ 	QueueFixture fx;
+@@ -2882,6 +2882,14 @@ void test_compute_function_table_bindings()
+ 	id<MTLVisibleFunctionTable> tables[3] = {u, nil, t};
+ 	[e setVisibleFunctionTables:tables withBufferRange:NSMakeRange(4, 3)];
+ 	[e setVisibleFunctionTables:tables withBufferRange:NSMakeRange(9, 0)];
++	id<MTLBuffer> buffers[2] = {nil, nil};
++	NSUInteger offsets[2] = {0, 0};
++	[e setBuffers:buffers offsets:offsets withRange:NSMakeRange(30, 2)];
++	id<MTLTexture> textures[2] = {nil, nil};
++	[e setTextures:textures withRange:NSMakeRange(127, 2)];
++	id<MTLSamplerState> samplers[2] = {nil, nil};
++	[e setSamplerStates:samplers withRange:NSMakeRange(15, 2)];
++	[e setVisibleFunctionTables:tables withBufferRange:NSMakeRange(30, 3)];
+ 	[e setVisibleFunctionTable:nil atBufferIndex:3];
+ 	[e endEncoding];
+ 	[cb commit];
+@@ -2889,12 +2897,17 @@ void test_compute_function_table_bindings()
+ 	std::vector<Op> ops = fx.nextOps(&seqno);
+ 	std::vector<RgfxComputeOpSetVisibleFunctionTable> ones;
+ 	std::vector<const Op *> ranges;
++	size_t rejected = 0;
+ 	for (const Op &op : ops) {
+ 		if (op.tag == RGFX_OP_COMPUTE_SET_VISIBLE_FUNCTION_TABLE)
+ 			ones.push_back(op.as<RgfxComputeOpSetVisibleFunctionTable>());
+ 		else if (op.tag == RGFX_OP_COMPUTE_SET_VISIBLE_FUNCTION_TABLES)
+ 			ranges.push_back(&op);
++		if (op.tag == RGFX_OP_COMPUTE_SET_BUFFERS || op.tag == RGFX_OP_COMPUTE_SET_TEXTURES ||
++		    op.tag == RGFX_OP_COMPUTE_SET_SAMPLER_STATES)
++			rejected++;
+ 	}
++	CHECK(rejected == 0);
+ 	CHECK(ones.size() == 2 && ranges.size() == 1);
+ 	if (ones.size() == 2 && ranges.size() == 1) {
+ 		CHECK(ones[0].table_obj_id == 0x77 && ones[0].index == 3);

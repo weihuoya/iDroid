@@ -68,3 +68,8 @@ Limit-compiler-pressure-for-the-mono-compositor.patch
 graphics-allow-partial-memory_map-without-capping-ho.patch
 RtSwapchain-enable-mutable-sRGB-drawable-views-when-.patch
 pool-compact-Shared-headroom-on-low-RAM-Android.patch
+bundle-a-withRange-selector-s-range-is-carried-only-.patch
+bundle-initLimits-fills-the-limits-table-where-the-d.patch
+Display-rotate-the-window-s-picture-by-REIMS_VGPU_WI.patch
+Report-window-display-state-to-hosts.patch
+bug-Display-wait-for-rotated-presents-to-complete.patch

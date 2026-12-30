@@ -1,0 +1,318 @@
+From 0000000000000000000000000000000000000000 Mon Sep 17 00:00:00 2001
+From: zhangwei <zwdreams@gmail.com>
+Date: Fri, 18 Dec 2026 11:06:28 +0800
+Subject: [PATCH] Display: rotate the window's picture by
+ REIMS_VGPU_WINDOW_ROTATION
+
+The Rocknix host shows a portrait guest's picture in a landscape window. The
+environment variable names a counter-clockwise rotation in degrees (90, 180 or
+270). The display's strip samples the turned texture coordinates and the
+picture is fitted inside the layout's image rectangle; the direct plane route
+stays off while a rotation is set.
+
+Signed-off-by: zhangwei <zwdreams@gmail.com>
+---
+ crates/reims-vgpu-window/src/env.rs      | 66 ++++++++++++++++++
+ crates/reims-vgpu/src/graphics/direct.rs |  4 ++
+ crates/reims-vgpu/src/graphics/sink.rs   | 88 +++++++++++++++++++++---
+ 3 files changed, 150 insertions(+), 8 deletions(-)
+
+diff --git a/crates/reims-vgpu-window/src/env.rs b/crates/reims-vgpu-window/src/env.rs
+index 3147f26362e9b32eba826792bb2554c437302f3d..5e5504edd429fe7ef9ca678bef28c1bde80d8aab 100644
+--- a/crates/reims-vgpu-window/src/env.rs
++++ b/crates/reims-vgpu-window/src/env.rs
+@@ -32,6 +32,8 @@ pub const BORDERLESS_VAR: &str = "REIMS_VGPU_WINDOW_BORDERLESS";
+ pub const SCREENS_VAR: &str = "REIMS_VGPU_WINDOW_SCREENS";
+ /// The set refresh rate's variable.
+ pub const REFRESH_RATE_VAR: &str = "REIMS_VGPU_WINDOW_REFRESH_RATE";
++/// The picture's rotation's variable.
++pub const ROTATION_VAR: &str = "REIMS_VGPU_WINDOW_ROTATION";
+ /// The highest refresh rate the variable takes, in hertz.
+ pub const REFRESH_RATE_MAX_HZ: f64 = 1000.0;
+ /// The live host-drag endpoint's variable.
+@@ -44,6 +46,37 @@ const OLD_HOST_DROP_URL_VAR: &str = "REIMS_VGPU_WINDOW_HOST_DROP_URL";
+ /// The drag-out exchange's variable.
+ pub const DRAG_OUT_DIR_VAR: &str = "REIMS_VGPU_WINDOW_DRAG_OUT_DIR";
+ 
++/// The picture's rotation in the window.
++#[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
++pub enum Rotation {
++    /// Unrotated.
++    #[default]
++    None,
++    /// A quarter turn counter-clockwise.
++    Ccw90,
++    /// Half a turn.
++    HalfTurn,
++    /// A quarter turn clockwise.
++    Cw90,
++}
++
++impl Rotation {
++    /// The quarter turns counter-clockwise: 0, 1, 2 or 3.
++    pub fn quarter_turns(self) -> u8 {
++        match self {
++            Rotation::None => 0,
++            Rotation::Ccw90 => 1,
++            Rotation::HalfTurn => 2,
++            Rotation::Cw90 => 3,
++        }
++    }
++
++    /// Whether the picture's width and height swap when it is turned: a quarter turn either way.
++    pub fn swaps_axes(self) -> bool {
++        matches!(self, Rotation::Ccw90 | Rotation::Cw90)
++    }
++}
++
+ /// What the variables say.
+ #[derive(Clone, Debug, Default, PartialEq)]
+ pub struct Settings {
+@@ -61,6 +94,8 @@ pub struct Settings {
+     /// Where a launcher stages files dragged out of the guest, `REIMS_VGPU_WINDOW_DRAG_OUT_DIR`;
+     /// `None` when unset, empty or not absolute, and on a host other than Windows or Linux.
+     pub drag_out_dir: Option<PathBuf>,
++    /// The picture's rotation in the window.
++    pub rotation: Rotation,
+ }
+ 
+ /// A live host-drag post's bearer token ([`HOST_DRAG_TOKEN_VAR`]). Its `Debug` writes nothing, so
+@@ -135,6 +170,17 @@ fn drag_out_dir(value: Option<&str>, supported: bool) -> Option<PathBuf> {
+     (supported && dir.is_absolute()).then_some(dir)
+ }
+ 
++/// A picture rotation in counter-clockwise degrees: `None` for a value other than 0, 90, 180 or
++/// 270 (spaces aside).
++pub fn parse_rotation(value: Option<&str>) -> Rotation {
++    match value.map(str::trim) {
++        Some("90") => Rotation::Ccw90,
++        Some("180") => Rotation::HalfTurn,
++        Some("270") => Rotation::Cw90,
++        _ => Rotation::None,
++    }
++}
++
+ /// Whether a switch's value turns it on.
+ fn parse_switch(value: &str) -> bool {
+     let value = value.trim();
+@@ -190,6 +236,7 @@ pub fn settings() -> &'static Settings {
+             refresh_mhz: parse_refresh_rate(var(REFRESH_RATE_VAR).as_deref()),
+             host_drag_token: host_drag_token(drag_token.as_deref()),
+             host_drag_url: host_drag_endpoint,
++            rotation: parse_rotation(var(ROTATION_VAR).as_deref()),
+             ..parse(borderless.as_deref(), screens.as_deref())
+         }
+     })
+@@ -249,6 +296,25 @@ mod tests {
+         }
+     }
+ 
++    /// A rotation is in counter-clockwise degrees, and anything else is unrotated
++    #[test]
++    fn the_rotation_is_a_quarter_turn_in_counter_clockwise_degrees() {
++        assert_eq!(parse_rotation(Some("90")), Rotation::Ccw90);
++        assert_eq!(parse_rotation(Some(" 180 ")), Rotation::HalfTurn);
++        assert_eq!(parse_rotation(Some("270")), Rotation::Cw90);
++        for none in [
++            None,
++            Some(""),
++            Some("0"),
++            Some("45"),
++            Some("-90"),
++            Some("360"),
++            Some("ccw"),
++        ] {
++            assert_eq!(parse_rotation(none), Rotation::None, "{none:?}");
++        }
++    }
++
+     /// The live drag endpoint is the literal loopback URL, spaces aside; unset or empty is off
+     #[test]
+     fn the_host_drag_url_is_the_loopback_url_or_off() {
+diff --git a/crates/reims-vgpu/src/graphics/direct.rs b/crates/reims-vgpu/src/graphics/direct.rs
+index 1d18b3c09ccbabaacddd3f5e45d9c7c0184ca7f4..f191945c9f506935616e5ab50b86f2ecce65554d 100644
+--- a/crates/reims-vgpu/src/graphics/direct.rs
++++ b/crates/reims-vgpu/src/graphics/direct.rs
+@@ -160,6 +160,8 @@ pub(crate) enum Reason {
+     /// The frame is not the drawable's size, or the drawable is under a point at the window's
+     /// scale, a size the plane's viewport cannot take.
+     Size,
++    /// The window's picture is rotated (`REIMS_VGPU_WINDOW_ROTATION`), which the plane cannot do.
++    Rotation,
+     /// The display's colour is not the identity.
+     Colour,
+     /// The window draws the guest's cursor over the frame.
+@@ -185,6 +187,7 @@ impl Reason {
+             Reason::Scanout => "window-direct-path-scanout",
+             Reason::LateRelease => "window-direct-path-late-release",
+             Reason::Size => "window-direct-path-size",
++            Reason::Rotation => "window-direct-path-rotation",
+             Reason::Colour => "window-direct-path-colour",
+             Reason::Cursor => "window-direct-path-cursor",
+             Reason::Overlay => "window-direct-path-overlay",
+@@ -833,6 +836,7 @@ mod tests {
+             Reason::Scanout,
+             Reason::LateRelease,
+             Reason::Size,
++            Reason::Rotation,
+             Reason::Colour,
+             Reason::Cursor,
+             Reason::Overlay,
+diff --git a/crates/reims-vgpu/src/graphics/sink.rs b/crates/reims-vgpu/src/graphics/sink.rs
+index 3be4d37c99319deb677bd31f312dbdced1d9e606..821619b48008763ca027ef1821e92a5e7ef8667d 100644
+--- a/crates/reims-vgpu/src/graphics/sink.rs
++++ b/crates/reims-vgpu/src/graphics/sink.rs
+@@ -225,6 +225,7 @@ use reims_vgpu_vulkan::core::sync::Mutex;
+ use reims_vgpu_vulkan::core::trace;
+ use reims_vgpu_vulkan::os::OsVm;
+ use reims_vgpu_vulkan::swapchain::Frame;
++use reims_vgpu_window::env::{self, Rotation};
+ use reims_vgpu_window::{DrawnCursor, DrawnOverlay, ImagePlace, PixelRect};
+ 
+ use reims_vgpu_vulkan::core::platform::resource::Buffer as _;
+@@ -751,6 +752,58 @@ const STRIP_COORDINATES: [f32; 8] = [0.0, 1.0, 0.0, 0.0, 1.0, 1.0, 1.0, 0.0];
+ /// `MTLPrimitiveTypeTriangleStrip`.
+ const TRIANGLE_STRIP: u64 = 4;
+ 
++/// The strip's texture coordinates with the picture turned `rotation` counter-clockwise: the
++/// source texel under each of the strip's screen corners.
++fn strip_coordinates(rotation: Rotation) -> [f32; 8] {
++    let mut coordinates = STRIP_COORDINATES;
++    for pair in coordinates.chunks_exact_mut(2) {
++        let (u, v) = (pair[0], pair[1]);
++        let (x, y) = match rotation {
++            Rotation::None => (u, v),
++            Rotation::Ccw90 => (1.0 - v, u),
++            Rotation::HalfTurn => (1.0 - u, 1.0 - v),
++            Rotation::Cw90 => (v, 1.0 - u),
++        };
++        pair[0] = x;
++        pair[1] = y;
++    }
++    coordinates
++}
++
++/// `frame` (width, height) turned by `rotation`, fitted inside `region` on whole pixels and
++/// centred; `region` unchanged without a rotation.
++fn rotation_region(region: PixelRect, frame: (u64, u64), rotation: Rotation) -> PixelRect {
++    if rotation == Rotation::None
++        || frame.0 == 0
++        || frame.1 == 0
++        || region.width == 0
++        || region.height == 0
++    {
++        return region;
++    }
++    let frame = if rotation.swaps_axes() {
++        (frame.1, frame.0)
++    } else {
++        frame
++    };
++    let (fw, fh) = (u128::from(frame.0), u128::from(frame.1));
++    let (rw, rh) = (u128::from(region.width), u128::from(region.height));
++    #[expect(clippy::as_conversions, reason = "pixel counts far below 2^52")]
++    let (width, height) = if fw * rh >= fh * rw {
++        let height = ((rw * fh + fw / 2) / fw) as u64;
++        (region.width, height.clamp(1, region.height))
++    } else {
++        let width = ((rh * fw + fh / 2) / fh) as u64;
++        (width.clamp(1, region.width), region.height)
++    };
++    PixelRect {
++        x: region.x + (region.width - width) / 2,
++        y: region.y + (region.height - height) / 2,
++        width,
++        height,
++    }
++}
++
+ /// `MTLPixelFormatBGRA8Unorm` and its sRGB form: the drawables whose middle row the shown
+ /// frame's log reads, 4 bytes a pixel in BGRA order.
+ const BGRA8_FORMATS: [u64; 2] = [80, 81];
+@@ -1623,8 +1676,6 @@ impl<P: ApiPlatform> ScanoutDraw<P> {
+         before_encode: &dyn Fn(&P::CommandBuffer) -> bool,
+     ) -> Option<(P::CommandBuffer, Option<Arc<DisplayHold>>)> {
+         let place = place.into();
+-        // The whole frame's rectangle, what the drawable's edges cut off it included.
+-        let image = place.image();
+         self.forget_if_recovered();
+         if self.shown.asleep() {
+             // The display's panel is off: black, whatever the guest shows.
+@@ -1640,7 +1691,16 @@ impl<P: ApiPlatform> ScanoutDraw<P> {
+             // A pass samples the surface over its place, whatever its size and format, through
+             // the display's view of it (the module doc, "Sizes" and "The display's view").
+             let frame = (surface.width(), surface.height());
+-            self.note_route("a presented surface, sampled", frame, image);
++            let place = if env::settings().rotation != Rotation::None {
++                ImagePlace::from(rotation_region(
++                    place.region,
++                    frame,
++                    env::settings().rotation,
++                ))
++            } else {
++                place
++            };
++            self.note_route("a presented surface, sampled", frame, place.image());
+             let Some(read) = view.of(&surface) else {
+                 reims_vgpu_vulkan::counted_warn!(
+                     VIEW_REFUSED_CODE,
+@@ -1650,9 +1710,10 @@ impl<P: ApiPlatform> ScanoutDraw<P> {
+                 return None;
+             };
+             let matrix = color.and_then(|(changes, color)| {
+-                texel_aligned_1to1(frame, (texture.width(), texture.height()), place)
+-                    .then(|| self.linear_srgb_matrix(*changes, color))
+-                    .flatten()
++                (env::settings().rotation == Rotation::None
++                    && texel_aligned_1to1(frame, (texture.width(), texture.height()), place))
++                .then(|| self.linear_srgb_matrix(*changes, color))
++                .flatten()
+             });
+             let srgb = matrix.as_ref().and_then(|matrix| {
+                 Some((
+@@ -1680,8 +1741,13 @@ impl<P: ApiPlatform> ScanoutDraw<P> {
+         }
+         let scanout = (*self.shown.scanout.lock())?;
+         let frame = (u64::from(scanout.width), u64::from(scanout.height));
++        let place = if env::settings().rotation != Rotation::None {
++            ImagePlace::from(rotation_region(place.region, frame, env::settings().rotation))
++        } else {
++            place
++        };
+         // Through a texture over its pixels (the module doc, "The import").
+-        self.note_route("the scanout, sampled", frame, image);
++        self.note_route("the scanout, sampled", frame, place.image());
+         let read = self.scanout_texture(&scanout)?;
+         let command_buffer =
+             self.encode_over(color, &read, texture, place, recorded, before_encode)?;
+@@ -1863,6 +1929,9 @@ impl<P: ApiPlatform> ScanoutDraw<P> {
+         if self.tables_off.load(Ordering::Relaxed) {
+             return None;
+         }
++        if env::settings().rotation != Rotation::None {
++            return None;
++        }
+         let matrix = usize::try_from(RGFX_COLOR_MATRIX).ok()?;
+         let format = drawable.pixel_format();
+         if color.1.stages.get(matrix)?.is_some() || !TABLE_DRAWABLES.contains(&format) {
+@@ -2151,9 +2220,10 @@ impl<P: ApiPlatform> ScanoutDraw<P> {
+                     let bytes: Vec<u8> = floats.iter().flat_map(|f| f.to_le_bytes()).collect();
+                     self.buffer_of(&bytes)
+                 };
++                let coordinates = strip_coordinates(env::settings().rotation);
+                 Some(Converter {
+                     positions: buffer(&STRIP_POSITIONS)?,
+-                    coordinates: buffer(&STRIP_COORDINATES)?,
++                    coordinates: buffer(&coordinates)?,
+                     vertex: function(VERTEX)?,
+                     matrix_vertex: function(MATRIX_VERTEX)?,
+                     fragments: [
+@@ -2255,6 +2325,8 @@ impl<P: ApiPlatform> ScanoutDraw<P> {
+             let queued = (shown.as_ref()).is_some_and(|(_, _, hold)| hold.queued);
+             if frame.own_pass || !sized || frame.region != whole || size.0 == 0 || size.1 == 0 {
+                 Some(Reason::Size)
++            } else if env::settings().rotation != Rotation::None {
++                Some(Reason::Rotation)
+             } else if !color.is_identity() {
+                 Some(Reason::Colour)
+             } else if frame.cursor {

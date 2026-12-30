@@ -1,0 +1,119 @@
+From 0000000000000000000000000000000000000000 Mon Sep 17 00:00:00 2001
+From: zhangwei <zwdreams@gmail.com>
+Date: Mon, 28 Dec 2026 19:02:16 +0800
+Subject: [PATCH] bug: Display: wait for rotated presents to complete
+
+A rotated window can copy an unfinished frame when a writer's submission is treated as completion. Wait for CB_COMPLETE on rotated windows while retaining the submission fast path for unrotated windows.
+
+Signed-off-by: zhangwei <zwdreams@gmail.com>
+---
+ crates/reims-vgpu/src/graphics/present.rs | 44 ++++++++++++++++++-----
+ 1 file changed, 36 insertions(+), 8 deletions(-)
+
+diff --git a/crates/reims-vgpu/src/graphics/present.rs b/crates/reims-vgpu/src/graphics/present.rs
+index 5cec5dc62b8bfc0624da9008cef55bfafe174a15..d2560e06cd527748d758c276ff93e29e87bdee39 100644
+--- a/crates/reims-vgpu/src/graphics/present.rs
++++ b/crates/reims-vgpu/src/graphics/present.rs
+@@ -16,8 +16,9 @@
+ //! decoder make its handle. A writer naming a queue the host does not hold (never made, destroyed,
+ //! closed, or ended by the device's reset) holds nothing.
+ //!
+-//! A writer rt has submitted to the GPU counts as finished too ([`PresentQueue::submitted`]): once
+-//! every command of it has passed `vkQueueSubmit2` (rt's submitted handler), each submission after
++//! For an unrotated window, a writer rt has submitted to the GPU counts as finished too
++//! ([`PresentQueue::submitted`]): once every command of it has passed `vkQueueSubmit2` (rt's
++//! submitted handler), each submission after
+ //! it on the device's one `VkQueue`, the window's draws among them, runs after it, each segment
+ //! ended by a global memory barrier, so a window draw submitted later reads what the writer drew.
+ //! A commit does not tell that point, nor does a scheduling: rt holds a queue's command buffers
+@@ -34,6 +35,11 @@
+ //! holds a video op does not count at its submission: the work its walk hands off to the host's
+ //! video runs off rt's queue, so it counts once finished.
+ //!
++//! A rotated window waits for `CB_COMPLETE` instead: on an Adreno 740 with Turnip, its copy could
++//! read an incomplete frame even when submitted after the frame's writer, cutting icons and text
++//! during a Home Screen drag. Waiting for completion kept all 25 frames of the same drag intact
++//! (**measured** 2026-12-28).
++//!
+ //! **The frame's signal.** A writer names itself in the copy's writers only once its buffer is
+ //! scheduled: a buffer rt holds back at an event wait, or behind one it holds, is named later,
+ //! and the guest's `CB_SUBMITTED` may come before (the host posts both from one handler, which
+@@ -168,6 +174,7 @@ use reims_vgpu_vulkan::core::num::{ToU64 as _, ToUsize as _};
+ use reims_vgpu_vulkan::core::platform::Platform;
+ use reims_vgpu_vulkan::core::platform::os::clock::MonoTime;
+ use reims_vgpu_vulkan::core::sync::{Condvar, Mutex, MutexGuard};
++use reims_vgpu_window::env;
+ 
+ use super::color::ColorChange;
+ use super::compile::Now;
+@@ -323,6 +330,10 @@ fn written(
+             .any(|seqnos| seqnos.get(queue).is_some_and(|s| s.contains(&w.seqno)))
+ }
+ 
++fn submitted_counts_as_finished(rotation: env::Rotation) -> bool {
++    rotation == env::Rotation::None
++}
++
+ impl<P: Platform> PresentQueue<P> {
+     /// The presents of the displays `presented` shows, display `i` by `presented[i]`.
+     pub(crate) fn new(presented: Vec<Arc<Presented<P>>>) -> Self {
+@@ -379,11 +390,11 @@ impl<P: Platform> PresentQueue<P> {
+     }
+ 
+     /// The command buffer at `seqno` of queue `queue`, which holds no video op and signals the
+-    /// shared events `signals`, is submitted to the GPU now, posted through `poster`: a present it
+-    /// writes for, or whose frame's signal it is, may be shown, its window draw submitted after it
+-    /// and so running after it (the module doc). On rt's submit thread, from its submitted
+-    /// handler: it waits for nothing but the presents' lock. A buffer of a queue the device's
+-    /// reset ended counts for nothing, as in [`Self::finished`].
++    /// shared events `signals`, is submitted to the GPU now, posted through `poster`: for an
++    /// unrotated window, a present it writes for, or whose frame's signal it is, may be shown, its
++    /// window draw submitted after it and so running after it (the module doc). On rt's submit
++    /// thread, from its submitted handler: it waits for nothing but the presents' lock. A buffer
++    /// of a queue the device's reset ended counts for nothing, as in [`Self::finished`].
+     pub(crate) fn submitted(
+         &self,
+         queue: u64,
+@@ -391,6 +402,9 @@ impl<P: Platform> PresentQueue<P> {
+         poster: &CompletionPoster,
+         signals: Vec<SharedSignal>,
+     ) {
++        if !submitted_counts_as_finished(env::settings().rotation) {
++            return;
++        }
+         let mut state = self.state.lock();
+         if poster.stale() {
+             return;
+@@ -1870,10 +1884,12 @@ mod tests {
+     use reims_vgpu_vulkan::core::sync::Mutex;
+ 
+     use reims_vgpu_graphics::wire::{RGFX_CONTEXT_OBJ_ID_SHIFT, RgfxSurfaceWriter};
++    use reims_vgpu_window::env;
+ 
+     use super::{
+         Answer, Cut, Drawing, FillSeen, Handled, LATE_LEAST, LastWriter, Late, LetGo,
+-        PresentAnswers, PresentQueue, Ran, TIMING, Taken, handled, with_handled, written,
++        PresentAnswers, PresentQueue, Ran, TIMING, Taken, handled, submitted_counts_as_finished,
++        with_handled, written,
+     };
+ 
+     /// The device's grid's period, a refresh's length.
+@@ -1960,6 +1976,18 @@ mod tests {
+         assert!(written(&finished, &submitted, &apart, &w), "finished");
+     }
+ 
++    #[test]
++    fn only_an_unrotated_window_counts_a_writer_s_submission_as_finished() {
++        assert!(submitted_counts_as_finished(env::Rotation::None));
++        for rotation in [
++            env::Rotation::Ccw90,
++            env::Rotation::HalfTurn,
++            env::Rotation::Cw90,
++        ] {
++            assert!(!submitted_counts_as_finished(rotation));
++        }
++    }
++
+     #[test]
+     fn a_single_absent_writer_is_dropped_like_multiple_absent_writers() {
+         let queue = PresentQueue::<crate::DefaultPlatform>::new(Vec::new());
