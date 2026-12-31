@@ -1,0 +1,107 @@
+#!/bin/bash
+# SPDX-License-Identifier: GPL-3.0-or-later
+#
+# Installs the Rocknix guest package (idroid-rocknix-guest-arm64e.tar.gz from the rocknix-gpu
+# release) and the Rocknix control scripts into /storage/iDroid.
+#
+#   install-guest [--ios DIR] [--no-helper] [--no-scripts] PACKAGE.tar.gz
+#
+# The package carries usr/libexec/{idroid-installd,idroid-dns,idroid-status-bar.dylib,
+# idroid-map-snapshot.dylib} and guest/share/Payload/Install.app. Stop iDroid before running
+# it. Unless --no-helper is given, the bundled Install.app is queued for the installer so it
+# appears on the Home Screen on the next boot.
+
+set -eu
+
+usage() {
+    sed -n '2,12s/^# \{0,1\}//p' "$0"
+}
+
+IOS=${IDROID_ROOT:-/storage/iDroid}
+HELPER=1
+SCRIPTS=1
+PACKAGE=
+while [ $# -gt 0 ]; do
+    case "$1" in
+        --ios) IOS=$2; shift 2 ;;
+        --no-helper) HELPER=0; shift ;;
+        --no-scripts) SCRIPTS=0; shift ;;
+        -h|--help) usage; exit 0 ;;
+        -*) echo "install-guest: unknown option: $1" >&2; usage >&2; exit 2 ;;
+        *) [ -z "$PACKAGE" ] || { echo "install-guest: extra argument: $1" >&2; exit 2; };
+           PACKAGE=$1; shift ;;
+    esac
+done
+[ -n "$PACKAGE" ] || { usage >&2; exit 2; }
+[ -f "$PACKAGE" ] || { echo "install-guest: file not found: $PACKAGE" >&2; exit 1; }
+[ -d "$IOS/root" ] || { echo "install-guest: no guest root under $IOS/root" >&2; exit 1; }
+
+SELF=$(cd "$(dirname "$0")" && pwd)
+STAGE=$(mktemp -d "${TMPDIR:-/tmp}/idroid-guest.XXXXXX")
+trap 'rm -rf "$STAGE"' EXIT
+tar -xzf "$PACKAGE" -C "$STAGE"
+
+ROOT=$IOS/root
+LIBEXEC=$ROOT/usr/libexec
+BIN=$IOS/bin
+mkdir -p "$LIBEXEC" "$BIN"
+
+install_file() {
+    local source=$1 target=$2 mode=$3 tmp
+    tmp="$target.tmp.$$"
+    cp "$source" "$tmp"
+    chmod "$mode" "$tmp"
+    mv -f "$tmp" "$target"
+}
+
+for name in idroid-installd idroid-dns idroid-status-bar.dylib idroid-map-snapshot.dylib; do
+    if [ -f "$STAGE/usr/libexec/$name" ]; then
+        install_file "$STAGE/usr/libexec/$name" "$LIBEXEC/$name" 755
+        echo "installed $LIBEXEC/$name"
+    else
+        echo "install-guest: package is missing usr/libexec/$name" >&2
+        exit 1
+    fi
+done
+
+if [ -d "$STAGE/guest/share/Payload/Install.app" ]; then
+    share=$IOS/guest/share
+    mkdir -p "$share"
+    rm -rf "$share/Payload.new" "$share/Payload.old"
+    cp -R "$STAGE/guest/share/Payload" "$share/Payload.new"
+    if [ -d "$share/Payload" ]; then mv "$share/Payload" "$share/Payload.old"; fi
+    mv "$share/Payload.new" "$share/Payload"
+    rm -rf "$share/Payload.old"
+    echo "installed $share/Payload/Install.app"
+else
+    echo "install-guest: package is missing guest/share/Payload/Install.app" >&2
+    exit 1
+fi
+
+FOLDER=$IOS/guest/share/Payload/Install.app/PlugIns/Folder.appex/Folder
+if [ -x "$FOLDER" ]; then
+    mkdir -p "$IOS/folder-provider"
+    install_file "$FOLDER" "$IOS/folder-provider/Folder" 755
+    echo "installed $IOS/folder-provider/Folder"
+else
+    echo "install-guest: package has no Folder.appex/Folder" >&2
+    exit 1
+fi
+
+if [ "$SCRIPTS" -eq 1 ]; then
+    for name in idroid idroid-folder idroid-ipa idroid-touch-watch; do
+        if [ -f "$SELF/$name" ]; then
+            install_file "$SELF/$name" "$BIN/$name" 755
+            echo "installed $BIN/$name"
+        fi
+    done
+fi
+
+if [ "$HELPER" -eq 1 ]; then
+    if [ -x "$BIN/idroid-ipa" ]; then
+        python3 "$BIN/idroid-ipa" --ios "$IOS" --helper
+    else
+        echo "install-guest: no $BIN/idroid-ipa to queue Install.app" >&2
+        exit 1
+    fi
+fi

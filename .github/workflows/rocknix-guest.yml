@@ -1,0 +1,76 @@
+# SPDX-License-Identifier: GPL-3.0-or-later
+#
+# Builds the iOS guest helpers for the Rocknix/SM8550 port on the Xcode runner and publishes
+# them to the rolling rocknix-gpu prerelease: the IPA installer, the DNS bridge, the status
+# bar/Home Screen adapter, the Maps widget snapshot adapter, and the Install.app share/Files
+# helper. The Linux gpu-host is built by rocknix-gpu.yml; the audio driver by
+# rocknix-guest-audio.yml.
+name: Rocknix Guest (iOS arm64e)
+
+on:
+  workflow_dispatch:
+
+concurrency:
+  group: rocknix-guest-${{ github.ref }}
+  cancel-in-progress: true
+
+permissions:
+  contents: write
+
+jobs:
+  guest:
+    runs-on: xcode-27
+    timeout-minutes: 30
+    env:
+      XCODE_VERSION: "27.2"
+    steps:
+      - uses: actions/checkout@v7
+
+      - name: Xcode
+        run: |
+          DEVELOPER_DIR="/Applications/Xcode_${XCODE_VERSION}.app/Contents/Developer"
+          echo "DEVELOPER_DIR=$DEVELOPER_DIR" >> "$GITHUB_ENV"
+          DEVELOPER_DIR="$DEVELOPER_DIR" xcrun --sdk iphoneos --show-sdk-version
+
+      - name: Build guest helpers
+        run: |
+          scripts/build-installer.sh
+          scripts/build-dns.sh
+
+      - name: Package
+        run: |
+          set -eux
+          test -f build/guest-installer/idroid-installd
+          test -f build/guest-installer/idroid-status-bar.dylib
+          test -f build/guest-installer/idroid-map-snapshot.dylib
+          test -f build/guest-dns/idroid-dns
+          test -x build/guest-installer/share/Payload/Install.app/Install
+          test -x build/guest-installer/share/Payload/Install.app/PlugIns/Folder.appex/Folder
+          rm -rf out pkg
+          mkdir -p pkg/usr/libexec pkg/guest/share out
+          cp build/guest-installer/idroid-installd pkg/usr/libexec/
+          cp build/guest-installer/idroid-status-bar.dylib pkg/usr/libexec/
+          cp build/guest-installer/idroid-map-snapshot.dylib pkg/usr/libexec/
+          cp build/guest-dns/idroid-dns pkg/usr/libexec/
+          cp -R build/guest-installer/share/Payload pkg/guest/share/
+          cp LICENSE pkg/
+          chmod 755 pkg/usr/libexec/*
+          tar -czf out/idroid-rocknix-guest-arm64e.tar.gz -C pkg usr guest LICENSE
+          (cd out && sha256sum idroid-rocknix-guest-arm64e.tar.gz \
+            > idroid-rocknix-guest-arm64e.tar.gz.sha256)
+
+      - name: Publish release
+        env:
+          GH_TOKEN: ${{ github.token }}
+          GH_REPO: ${{ github.repository }}
+        run: |
+          set -eux
+          TAG=rocknix-gpu
+          if gh release view "$TAG" >/dev/null 2>&1; then
+            gh release upload "$TAG" out/* --clobber
+          else
+            gh release create "$TAG" out/* --target "$GITHUB_SHA" \
+              --title "iDroid Rocknix GPU (Linux arm64)" \
+              --notes "Linux arm64 GPU host, iOS guest audio driver, and Rocknix iOS guest helpers." \
+              --prerelease --latest=false
+          fi

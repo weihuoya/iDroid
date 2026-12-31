@@ -1,0 +1,166 @@
+#!/usr/bin/env python3
+# SPDX-License-Identifier: GPL-3.0-or-later
+"""Queue an IPA (or the bundled Install.app helper) for iDroid's iOS installer.
+
+The installer daemon (guest/installer/idroid-installd.m) scans
+private/var/mobile/Media/iDroidInbox/NAME, each NAME a directory holding Payload/<app>.app.
+An unpacked .ipa is extracted there as NAME.part, renamed when whole, and the .wake FIFO is
+written so a running daemon picks it up at once; a daemon starting later scans the inbox.
+"""
+
+import argparse
+import os
+import posixpath
+import shutil
+import stat
+import sys
+import time
+import uuid
+import zipfile
+
+
+class InstallError(Exception):
+    pass
+
+
+def entry_name():
+    now = time.time()
+    milliseconds = int(now * 1000) % 1000
+    return time.strftime("%Y%m%d-%H%M%S", time.localtime(now)) + f"-{milliseconds:03d}-{uuid.uuid4()}"
+
+
+def safe_components(name):
+    if not name or name.startswith("/") or "\\" in name or "\x00" in name:
+        return None
+    parts = [part for part in name.split("/") if part]
+    if not parts or any(part in (".", "..") for part in parts):
+        return None
+    if parts[0] != "Payload":
+        return None
+    if any(part.startswith("._") for part in parts):
+        return None
+    return parts
+
+
+def resolved_inside(payload_root, relative):
+    resolved = posixpath.normpath(relative)
+    if resolved == "Payload" or resolved.startswith("Payload/"):
+        return True
+    return False
+
+
+def unpack_ipa(path, part):
+    try:
+        archive = zipfile.ZipFile(path)
+    except (OSError, zipfile.BadZipFile) as error:
+        raise InstallError(f"not a ZIP archive: {error}") from error
+    with archive:
+        pending_links = []
+        payload_root = os.path.join(part, "Payload")
+        for info in archive.infolist():
+            name = info.filename
+            parts = safe_components(name)
+            if parts is None:
+                continue
+            relative = "/".join(parts)
+            target = os.path.join(part, *parts)
+            mode = info.external_attr >> 16
+            if stat.S_ISLNK(mode):
+                with archive.open(info) as link:
+                    raw = link.read(4097)
+                if len(raw) > 4096 or b"\x00" in raw:
+                    raise InstallError(f"invalid symlink: {name}")
+                link_target = raw.decode("utf-8", errors="surrogateescape")
+                if not link_target or link_target.startswith("/"):
+                    raise InstallError(f"invalid symlink: {name}")
+                location = posixpath.dirname(relative)
+                resolved = posixpath.normpath(posixpath.join(location, link_target))
+                if not resolved_inside(payload_root, resolved):
+                    raise InstallError(f"symlink escapes Payload: {name}")
+                pending_links.append((target, link_target))
+            elif info.is_dir() or name.endswith("/"):
+                os.makedirs(target, exist_ok=True)
+            else:
+                os.makedirs(os.path.dirname(target), exist_ok=True)
+                with archive.open(info) as source, open(target, "wb") as output:
+                    shutil.copyfileobj(source, output, 1 << 16)
+                os.chmod(target, 0o644)
+        for target, link_target in pending_links:
+            os.makedirs(os.path.dirname(target), exist_ok=True)
+            if not os.path.lexists(target):
+                os.symlink(link_target, target)
+    if not os.path.isdir(payload_root):
+        raise InstallError("the archive has no Payload/ directory")
+    apps = [name for name in os.listdir(payload_root)
+            if name.endswith(".app") and os.path.isdir(os.path.join(payload_root, name))
+            and not os.path.islink(os.path.join(payload_root, name))]
+    if len(apps) != 1:
+        raise InstallError("Payload/ must contain exactly one .app bundle")
+    return apps[0][:-4]
+
+
+def queue_helper(ios, part):
+    source = os.path.join(ios, "guest", "share", "Payload", "Install.app")
+    if not os.path.isdir(source):
+        raise InstallError(f"no Install.app at {source}; deploy the Rocknix guest package first")
+    payload = os.path.join(part, "Payload")
+    os.makedirs(payload, exist_ok=True)
+    shutil.copytree(source, os.path.join(payload, "Install.app"), symlinks=True)
+    return "Install.app"
+
+
+def wake(inbox):
+    path = os.path.join(inbox, ".wake")
+    try:
+        fd = os.open(path, os.O_WRONLY | os.O_NONBLOCK | os.O_CLOEXEC)
+    except OSError:
+        return False
+    try:
+        os.write(fd, b"x")
+    except OSError:
+        return False
+    finally:
+        os.close(fd)
+    return True
+
+
+def main():
+    parser = argparse.ArgumentParser(description="Queue an IPA for iDroid's iOS installer")
+    parser.add_argument("--ios", default=os.environ.get("IDROID_ROOT", "/storage/iDroid"),
+                        help="iDroid home (default /storage/iDroid)")
+    parser.add_argument("--helper", action="store_true", help="queue the bundled Install.app helper")
+    parser.add_argument("path", nargs="?", help="path to a .ipa/.tipa file")
+    options = parser.parse_args()
+    if options.helper == (options.path is not None):
+        parser.error("pass exactly one of a .ipa path or --helper")
+
+    ios = os.path.abspath(options.ios)
+    inbox = os.path.join(ios, "root", "private", "var", "mobile", "Media", "iDroidInbox")
+    os.makedirs(inbox, exist_ok=True)
+    entry = entry_name()
+    part = os.path.join(inbox, entry + ".part")
+    os.mkdir(part)
+    try:
+        if options.helper:
+            name = queue_helper(ios, part)
+        else:
+            if not os.path.isfile(options.path):
+                raise InstallError(f"file not found: {options.path}")
+            name = unpack_ipa(options.path, part)
+        os.rename(part, os.path.join(inbox, entry))
+    except BaseException:
+        shutil.rmtree(part, ignore_errors=True)
+        raise
+
+    if wake(inbox):
+        print(f"queued {name} ({entry}); it will install in iOS")
+    else:
+        print(f"queued {name} ({entry}); iOS is not running, it will install on next boot")
+
+
+if __name__ == "__main__":
+    try:
+        sys.exit(main())
+    except InstallError as error:
+        print(f"idroid-ipa: {error}", file=sys.stderr)
+        sys.exit(1)

@@ -1,0 +1,226 @@
+#!/usr/bin/env python3
+# SPDX-License-Identifier: GPL-3.0-or-later
+"""Serve a host directory to iOS's Files app through /dev/idroid-folder.
+
+The guest's FileProvider extension (guest/share/FolderLink.m) opens /dev/idroid-folder, which
+ikernel bridges to a stream socket beside the guest root (kernel/bsd.cpp open_bridge). Each
+connection carries one request: 4-byte network-order length and JSON {"op", "path"}; the reply
+is the same framing. "item" returns {"item": row}, "list" adds "children", and "get" then sends
+the file as length-prefixed frames ended by a zero-length frame. Rows use the fields
+AndroidFolder.java sends: id, name, folder, size, modified (milliseconds).
+"""
+
+import argparse
+import errno
+import json
+import os
+import signal
+import socket
+import socketserver
+import stat
+import struct
+import sys
+
+MAX_REQUEST = 65536
+MAX_CHUNK = 65536
+MAX_EMPTY_READS = 16
+
+
+class Missing(Exception):
+    pass
+
+
+def frame(length, data=None):
+    if data is None:
+        return struct.pack(">I", length)
+    return struct.pack(">I", length) + data
+
+
+def row_for(path, name):
+    try:
+        st = os.stat(path)
+    except OSError as error:
+        raise Missing() from error
+    if stat.S_ISDIR(st.st_mode):
+        return {"id": name, "name": name, "folder": True, "modified": int(st.st_mtime * 1000)}
+    if not stat.S_ISREG(st.st_mode):
+        raise Missing()
+    row = {
+        "id": name,
+        "name": name,
+        "folder": False,
+        "size": st.st_size,
+        "modified": int(st.st_mtime * 1000),
+    }
+    return row
+
+
+class Folder:
+    def __init__(self, root):
+        self.root = os.path.realpath(root)
+
+    def resolve(self, parts):
+        if not isinstance(parts, list):
+            raise Missing()
+        if not os.path.isdir(self.root):
+            raise Missing()
+        current = self.root
+        for index, part in enumerate(parts):
+            if not isinstance(part, str) or not part or part in (".", ".."):
+                raise Missing()
+            if "/" in part or "\x00" in part or part.startswith("."):
+                raise Missing()
+            candidate = os.path.realpath(os.path.join(current, part))
+            if os.path.commonpath([self.root, candidate]) != self.root:
+                raise Missing()
+            if not os.path.exists(candidate):
+                raise Missing()
+            if index + 1 < len(parts) and not os.path.isdir(candidate):
+                raise Missing()
+            current = candidate
+        return current
+
+    def item(self, parts):
+        if not parts:
+            return {"name": "iDroid", "folder": True}
+        return row_for(self.resolve(parts), parts[-1])
+
+    def children(self, parts):
+        directory = self.resolve(parts)
+        if not os.path.isdir(directory):
+            raise Missing()
+        rows = []
+        try:
+            entries = list(os.scandir(directory))
+        except OSError as error:
+            raise Missing() from error
+        for entry in sorted(entries, key=lambda item: item.name):
+            name = entry.name
+            if name.startswith("."):
+                continue
+            real = os.path.realpath(entry.path)
+            if os.path.commonpath([self.root, real]) != self.root:
+                continue
+            try:
+                row = row_for(real, name)
+            except Missing:
+                continue
+            rows.append(row)
+        return rows
+
+
+class Handler(socketserver.BaseRequestHandler):
+    def handle(self):
+        conn = self.request
+        try:
+            creds = conn.getsockopt(socket.SOL_SOCKET, socket.SO_PEERCRED, struct.calcsize("3i"))
+            _pid, uid, _gid = struct.unpack("3i", creds)
+            if uid != os.geteuid():
+                return
+            conn.settimeout(30)
+            header = self.recv_exact(4)
+            (length,) = struct.unpack(">I", header)
+            if length < 1 or length > MAX_REQUEST:
+                return
+            request = json.loads(self.recv_exact(length).decode("utf-8"))
+            op = request.get("op")
+            parts = request.get("path")
+            folder = self.server.folder
+
+            if not parts:
+                if op == "item" and not os.path.isdir(folder.root):
+                    self.reply({"error": "offline"})
+                    return
+            try:
+                item = folder.item(parts)
+                if op == "list":
+                    children = folder.children(parts)
+                    self.reply({"item": item, "children": children})
+                elif op == "get":
+                    if item["folder"]:
+                        raise Missing()
+                    path = folder.resolve(parts)
+                    self.reply({"item": item})
+                    self.send_file(path)
+                elif op == "item":
+                    self.reply({"item": item})
+                else:
+                    self.reply({"error": "missing"})
+            except Missing:
+                self.reply({"error": "missing"})
+        except (OSError, ValueError, json.JSONDecodeError):
+            return
+
+    def recv_exact(self, size):
+        data = bytearray()
+        while len(data) < size:
+            chunk = self.request.recv(size - len(data))
+            if not chunk:
+                raise ConnectionError("short read")
+            data.extend(chunk)
+        return bytes(data)
+
+    def reply(self, value):
+        data = json.dumps(value, separators=(",", ":")).encode("utf-8")
+        self.request.sendall(frame(len(data), data))
+
+    def send_file(self, path):
+        with open(path, "rb") as source:
+            empty_reads = 0
+            while True:
+                chunk = source.read(MAX_CHUNK)
+                if not chunk:
+                    break
+                self.request.sendall(frame(len(chunk), chunk))
+                empty_reads = 0
+        self.request.sendall(frame(0))
+
+
+class Server(socketserver.ThreadingMixIn, socketserver.UnixStreamServer):
+    daemon_threads = True
+    allow_reuse_address = True
+    request_queue_size = 16
+
+    def __init__(self, path, folder):
+        self.folder = folder
+        super().__init__(path, Handler)
+
+
+def main():
+    parser = argparse.ArgumentParser(description="Serve a host directory to iDroid's Files app")
+    parser.add_argument("--root", default="/storage/iDroid/shared", help="directory to share")
+    parser.add_argument("--socket", default="/storage/iDroid/folder.sock", help="Unix socket path")
+    options = parser.parse_args()
+
+    os.makedirs(options.root, exist_ok=True)
+    parent = os.path.dirname(options.socket)
+    if parent:
+        os.makedirs(parent, exist_ok=True)
+    try:
+        st = os.lstat(options.socket)
+        if stat.S_ISSOCK(st.st_mode):
+            os.unlink(options.socket)
+    except FileNotFoundError:
+        pass
+
+    def stop(_signum, _frame):
+        raise SystemExit(0)
+
+    signal.signal(signal.SIGTERM, stop)
+    signal.signal(signal.SIGINT, stop)
+
+    server = Server(options.socket, Folder(options.root))
+    try:
+        os.chmod(options.socket, 0o600)
+        print(f"folder: serving {options.root} on {options.socket}", flush=True)
+        server.serve_forever()
+    finally:
+        server.server_close()
+        try:
+            os.unlink(options.socket)
+        except FileNotFoundError:
+            pass
+
+
+if __name__ == "__main__":
+    sys.exit(main())

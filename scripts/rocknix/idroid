@@ -1,0 +1,948 @@
+#!/bin/bash
+# SPDX-License-Identifier: GPL-3.0-or-later
+#
+# iDroid 控制脚本:启停 iOS(ikernel + guest)与 gpu-host Wayland 窗口,
+# 切换窗口显示/隐藏,并报告当前配置与生效方向。
+#
+#   idroid start [--orientation landscape|portrait]
+#   idroid stop
+#   idroid show
+#   idroid hide
+#   idroid toggle
+#   idroid status [--json]
+#
+# rockdash 的 idroid.* op 只调用这里的白名单子命令;长生命周期进程由
+# systemd-run 瞬时 unit 托管(独立 cgroup),没有 systemd-run 时退回 setsid。
+
+set -u
+
+IOS=${IDROID_ROOT:-/storage/iDroid}
+ROOT=$IOS/root
+BIN=$IOS/bin
+GPU=$IOS/gpu-linux
+IKERNEL=$BIN/ikernel
+FWPREP=$BIN/fwprep
+HOST_BIN=$GPU/bin/gpu-host
+HOST_LIB=$GPU/lib/libreims_vgpu.so
+COMPILE_BIN=$GPU/bin/reims-vgpu-compile
+RUN=$IOS/run
+TOUCH_WATCH=$BIN/idroid-touch-watch
+TOUCH_CONTROL=$RUN/touch-control
+FOLDER_CMD=$BIN/idroid-folder
+FOLDER_ROOT=${IDROID_FOLDER_ROOT:-$IOS/shared}
+FOLDER_SOCKET=$IOS/folder.sock
+IPA_CMD=$BIN/idroid-ipa
+BOOT_LOG=$IOS/boot.log
+VIEWER_LOG=$IOS/viewer.log
+STATE_FILE=${ROCKDASH_SYS_STATE_FILE:-${ROCKDASH_DATA_DIR:-/storage/games-external/opt/rockdash/data}/state.json}
+PANEL_PORT=${IDROID_PANEL_PORT:-27042}
+TOUCH_TRANSFORM=${IDROID_TOUCH_TRANSFORM:-270}
+MIC=${IDROID_MIC:-0}
+AUDIO_DRIVER=$ROOT/Library/Audio/Plug-Ins/HAL/iDroidAudio.driver/iDroidAudio
+AUDIO_BUNDLE=$IOS/guest/iDroidAudio.driver
+AUDIO_SOCKET=$RUN/audio.sock
+VOLUME_SOCKET=$IOS/volume.sock
+MIC_PCM=$IOS/mic-pcm.fifo
+MIC_DEMAND=$IOS/mic-demand.fifo
+DRM_OUTPUT=${IDROID_DRM_OUTPUT:-DSI-1}
+XDG_RUNTIME_DIR=${IDROID_XDG_RUNTIME_DIR:-/var/run/0-runtime-dir}
+WAYLAND_DISPLAY=${IDROID_WAYLAND_DISPLAY:-wayland-1}
+GPU_SOCKET=${IDROID_GPU_SOCKET:-@idroid-gpu}
+UNIT_GPU=${IDROID_GPU_UNIT:-rockdash-idroid-gpu.service}
+UNIT_IOS=${IDROID_IOS_UNIT:-rockdash-idroid-ios.service}
+UNIT_TOUCH=${IDROID_TOUCH_UNIT:-rockdash-idroid-touch.service}
+UNIT_FOLDER=${IDROID_FOLDER_UNIT:-rockdash-idroid-folder.service}
+LOCK_FILE=$RUN/idroid.lock
+
+err() {
+    echo "idroid: $*" >&2
+}
+
+# ---- 路径与进程 ------------------------------------------------------------
+
+pid_matches() {
+    local pid=$1 expected=$2 exe canonical
+    [ -n "$pid" ] && [ -r "/proc/$pid/exe" ] || return 1
+    exe=$(readlink "/proc/$pid/exe" 2>/dev/null) || return 1
+    exe=${exe% (deleted)}
+    canonical=$(readlink -f "$expected" 2>/dev/null || printf '%s' "$expected")
+    [ "$exe" = "$expected" ] || [ "$exe" = "$canonical" ]
+}
+
+read_pid_file() {
+    [ -r "$1" ] || return 0
+    head -n 1 "$1" 2>/dev/null | tr -cd '0-9'
+}
+
+ikernel_pid() {
+    local pid
+    pid=$(read_pid_file "$RUN/ikernel.pid")
+    pid_matches "$pid" "$IKERNEL" && printf '%s\n' "$pid"
+}
+
+gpu_host_pid() {
+    local pid
+    pid=$(read_pid_file "$RUN/gpu-host.pid")
+    pid_matches "$pid" "$HOST_BIN" && printf '%s\n' "$pid"
+}
+
+pids_with_exe() {
+    local expected=$1 canonical p pid exe
+    if command -v python3 >/dev/null 2>&1; then
+        python3 - "$expected" "$$" <<'PY' 2>/dev/null
+import os, sys
+expected = sys.argv[1]
+self_pid = sys.argv[2]
+canonical = os.path.realpath(expected)
+for entry in os.listdir("/proc"):
+    if not entry.isdigit() or entry == self_pid:
+        continue
+    try:
+        exe = os.readlink(f"/proc/{entry}/exe")
+    except OSError:
+        continue
+    if exe.endswith(" (deleted)"):
+        exe = exe[: -len(" (deleted)")]
+    if exe == expected or exe == canonical:
+        print(entry)
+PY
+        return 0
+    fi
+    canonical=$(readlink -f "$expected" 2>/dev/null || printf '%s' "$expected")
+    for p in /proc/[0-9]*; do
+        pid=${p#/proc/}
+        [ "$pid" = "$$" ] && continue
+        exe=$(readlink "$p/exe" 2>/dev/null) || continue
+        exe=${exe% (deleted)}
+        if [ "$exe" = "$expected" ] || [ "$exe" = "$canonical" ]; then
+            printf '%s\n' "$pid"
+        fi
+    done
+}
+
+missing_components() {
+    local missing=() item
+    for item in "$IKERNEL" "$HOST_BIN" "$HOST_LIB" "$COMPILE_BIN" "$ROOT/sbin/launchd" "$AUDIO_DRIVER"; do
+        [ -e "$item" ] || missing+=("$item")
+    done
+    if [ ${#missing[@]} -gt 0 ]; then
+        printf '%s\n' "${missing[@]}"
+    fi
+}
+
+available() {
+    [ -z "$(missing_components)" ]
+}
+
+install_audio_driver() {
+    [ -d "$AUDIO_BUNDLE" ] || return 0
+    local destination=$ROOT/Library/Audio/Plug-Ins/HAL/iDroidAudio.driver
+    mkdir -p "$destination" || return 1
+    cp -f "$AUDIO_BUNDLE/iDroidAudio" "$destination/iDroidAudio" || return 1
+    cp -f "$AUDIO_BUNDLE/Info.plist" "$destination/Info.plist" || return 1
+    chmod 755 "$destination/iDroidAudio"
+}
+
+panel_listening() {
+    local port_hex
+    port_hex=$(printf '%04X' "$PANEL_PORT")
+    awk -v p="$port_hex" 'FNR>1 { split($2,a,":"); if (a[2]==p && $4=="0A") found=1 } END { exit !found }' \
+        /proc/net/tcp /proc/net/tcp6 2>/dev/null
+}
+
+gpu_socket_listening() {
+    grep -Fq "$GPU_SOCKET" /proc/net/unix 2>/dev/null
+}
+
+gpu_active_orientation() {
+    local pid=$1 deg="" args envs
+    [ -n "$pid" ] || return 0
+    args=$(tr '\0' '\n' < "/proc/$pid/cmdline" 2>/dev/null)
+    deg=$(printf '%s\n' "$args" | awk 'prev=="--rotation" { print; exit } { prev=$0 }')
+    if [ -z "$deg" ]; then
+        envs=$(tr '\0' '\n' < "/proc/$pid/environ" 2>/dev/null)
+        deg=$(printf '%s\n' "$envs" | sed -n 's/^REIMS_VGPU_WINDOW_ROTATION=//p' | head -n 1)
+    fi
+    case "$deg" in
+        90|270) echo landscape ;;
+        0|180|"") echo portrait ;;
+        *) echo landscape ;;
+    esac
+}
+
+config_orientation() {
+    local orient=""
+    if [ -r "$STATE_FILE" ]; then
+        if command -v jq >/dev/null 2>&1; then
+            orient=$(jq -r '.entries["idroid:config"].value.orientation? // .entries["idroid:config"].value? // empty' "$STATE_FILE" 2>/dev/null)
+        elif command -v python3 >/dev/null 2>&1; then
+            orient=$(python3 - "$STATE_FILE" <<'PY' 2>/dev/null
+import json, sys
+try:
+    with open(sys.argv[1], "r", encoding="utf-8") as f:
+        data = json.load(f)
+    value = data.get("entries", {}).get("idroid:config", {}).get("value")
+    if isinstance(value, dict):
+        value = value.get("orientation")
+    if isinstance(value, str):
+        print(value)
+except Exception:
+    pass
+PY
+)
+        fi
+    fi
+    case "$orient" in
+        landscape|portrait) echo "$orient" ;;
+        *) echo landscape ;;
+    esac
+}
+
+# ---- sway 窗口 -------------------------------------------------------------
+
+sway_sock() {
+    local sock
+    if [ -n "${SWAYSOCK:-}" ] && [ -S "$SWAYSOCK" ]; then
+        printf '%s\n' "$SWAYSOCK"
+        return 0
+    fi
+    for sock in "$XDG_RUNTIME_DIR"/sway-ipc.*.sock; do
+        if [ -S "$sock" ]; then
+            printf '%s\n' "$sock"
+            return 0
+        fi
+    done
+    return 1
+}
+
+run_sway() {
+    local sock
+    sock=$(sway_sock) || return 1
+    SWAYSOCK="$sock" swaymsg "$@"
+}
+
+sway_cmd() {
+    local sock out
+    sock=$(sway_sock) || { err "未找到 sway IPC socket"; return 1; }
+    out=$(SWAYSOCK="$sock" swaymsg "$@" 2>&1) || { err "$out"; return 1; }
+    case "$out" in
+        *'"success":false'*) err "$out"; return 1 ;;
+    esac
+    return 0
+}
+
+# 输出 none / visible / hidden。
+window_state() {
+    local tree
+    tree=$(run_sway -t get_tree 2>/dev/null) || { echo none; return; }
+    if command -v python3 >/dev/null 2>&1; then
+        printf '%s' "$tree" | python3 -c '
+import json, sys
+try:
+    tree = json.load(sys.stdin)
+except Exception:
+    print("none")
+    raise SystemExit
+found = []
+def walk(node, in_scratchpad):
+    if not isinstance(node, dict):
+        return
+    kind = node.get("type")
+    name = node.get("name")
+    if kind == "output" and name == "__i3":
+        in_scratchpad = True
+    if kind == "workspace" and name == "__i3_scratch":
+        in_scratchpad = True
+    if node.get("app_id") in ("idroid", "reims-vgpu"):
+        visible = node.get("visible", True) is not False and not in_scratchpad
+        if visible:
+            found.append("visible")
+        elif in_scratchpad or node.get("scratchpad_state", "none") != "none":
+            found.append("scratchpad")
+        else:
+            found.append("hidden")
+    for key in ("nodes", "floating_nodes"):
+        for child in node.get(key) or []:
+            walk(child, in_scratchpad)
+walk(tree, False)
+if "visible" in found:
+    print("visible")
+elif "scratchpad" in found:
+    print("scratchpad")
+elif found:
+    print("hidden")
+else:
+    print("none")
+' 2>/dev/null || echo none
+    elif command -v jq >/dev/null 2>&1; then
+        printf '%s' "$tree" | jq -r '
+            [.. | objects | select(.app_id? == "idroid" or .app_id? == "reims-vgpu")
+             | {visible: (.visible // true), scratchpad: ((.scratchpad_state // "none") != "none")}] as $w
+            | if ($w | map(.visible) | any) then "visible"
+              elif ($w | map(.scratchpad) | any) then "scratchpad"
+              elif ($w | length) > 0 then "hidden"
+              else "none" end
+        ' 2>/dev/null || echo none
+    else
+        echo none
+    fi
+}
+
+idroid_app_id() {
+    local tree
+    tree=$(run_sway -t get_tree 2>/dev/null) || return 0
+    if command -v jq >/dev/null 2>&1; then
+        printf '%s' "$tree" | jq -r '[.. | objects | select(.app_id? == "idroid" or .app_id? == "reims-vgpu") | .app_id] | first // empty' 2>/dev/null
+    elif command -v python3 >/dev/null 2>&1; then
+        printf '%s' "$tree" | python3 -c '
+import json, sys
+try:
+    tree = json.load(sys.stdin)
+except Exception:
+    raise SystemExit
+def walk(node):
+    if not isinstance(node, dict):
+        return None
+    if node.get("app_id") in ("idroid", "reims-vgpu"):
+        return node["app_id"]
+    for key in ("nodes", "floating_nodes"):
+        for child in node.get(key) or []:
+            found = walk(child)
+            if found:
+                return found
+    return None
+print(walk(tree) or "")
+' 2>/dev/null
+    fi
+}
+
+focused_app() {
+    local tree
+    tree=$(run_sway -t get_tree 2>/dev/null) || return 0
+    if command -v jq >/dev/null 2>&1; then
+        printf '%s' "$tree" | jq -r '.. | objects | select(.focused? == true and .app_id? != null) | .app_id' 2>/dev/null | head -n 1
+    elif command -v python3 >/dev/null 2>&1; then
+        printf '%s' "$tree" | python3 -c '
+import json, sys
+try:
+    tree = json.load(sys.stdin)
+except Exception:
+    raise SystemExit
+def walk(node):
+    if not isinstance(node, dict):
+        return None
+    if node.get("focused") is True and isinstance(node.get("app_id"), str):
+        return node["app_id"]
+    for key in ("nodes", "floating_nodes"):
+        for child in node.get(key) or []:
+            found = walk(child)
+            if found:
+                return found
+    return None
+print(walk(tree) or "")
+' 2>/dev/null
+    fi
+}
+
+focus_dashboard() {
+    sway_cmd '[app_id="rockdash"]' fullscreen enable >/dev/null 2>&1 || true
+    sway_cmd '[app_id="rockdash"]' focus >/dev/null 2>&1 || true
+}
+
+do_show() {
+    local state app_id
+    state=$(window_state)
+    case "$state" in
+        none) err "iDroid 窗口未运行"; return 1 ;;
+        hidden) ;;
+        scratchpad) ;;
+        visible) ;;
+    esac
+    app_id=$(idroid_app_id)
+    [ -n "$app_id" ] || app_id=reims-vgpu
+    if [ "$state" = "scratchpad" ]; then
+        sway_cmd "[app_id=\"$app_id\"]" scratchpad show || return 1
+    fi
+    sway_cmd "[app_id=\"$app_id\"]" fullscreen enable || return 1
+    sway_cmd "[app_id=\"$app_id\"]" focus || return 1
+}
+
+do_hide() {
+    local state app_id
+    state=$(window_state)
+    case "$state" in
+        none) err "iDroid 窗口未运行"; return 1 ;;
+        hidden) focus_dashboard; return 0 ;;
+        scratchpad) focus_dashboard; return 0 ;;
+        visible) ;;
+    esac
+    app_id=$(idroid_app_id)
+    [ -n "$app_id" ] || app_id=reims-vgpu
+    sway_cmd "[app_id=\"$app_id\"]" move scratchpad || return 1
+    focus_dashboard
+}
+
+# ---- 启停 ------------------------------------------------------------------
+
+lock_lifecycle() {
+    mkdir -p "$RUN"
+    exec 9>"$LOCK_FILE"
+    if ! flock -n 9; then
+        err "另一个 idroid 启停操作正在进行"
+        exit 1
+    fi
+}
+
+stop_touch_watch() {
+    systemctl stop "$UNIT_TOUCH" >/dev/null 2>&1 || true
+    systemctl reset-failed "$UNIT_TOUCH" >/dev/null 2>&1 || true
+    local pid
+    pid=$(read_pid_file "$RUN/touch-watch.pid")
+    if [ -n "$pid" ] && [ -r "/proc/$pid/cmdline" ] \
+        && tr '\0' ' ' < "/proc/$pid/cmdline" 2>/dev/null | grep -q "idroid-touch-watch"; then
+        kill -TERM "$pid" 2>/dev/null || true
+        sleep 0.1
+        kill -KILL "$pid" 2>/dev/null || true
+    fi
+    rm -f "$RUN/touch-watch.pid" "$TOUCH_CONTROL" "$TOUCH_CONTROL.tmp"
+}
+
+start_touch_watch() {
+    [ -r "$TOUCH_WATCH" ] || return 1
+    command -v python3 >/dev/null 2>&1 || return 1
+    mkdir -p "$RUN"
+    printf '0\n' > "$TOUCH_CONTROL"
+    if [ -x /usr/bin/systemd-run ]; then
+        if ! systemd-run --quiet --unit="$UNIT_TOUCH" --collect \
+            --property=Type=simple \
+            --property="StandardOutput=append:$RUN/touch-watch.log" \
+            --property="StandardError=append:$RUN/touch-watch.log" \
+            --working-directory="$IOS" \
+            /usr/bin/python3 "$TOUCH_WATCH" "$TOUCH_CONTROL" >> "$RUN/start.log" 2>&1; then
+            rm -f "$TOUCH_CONTROL"
+            return 1
+        fi
+        sleep 0.2
+        if [ "$(systemctl is-active "$UNIT_TOUCH" 2>/dev/null)" != "active" ]; then
+            rm -f "$TOUCH_CONTROL"
+            return 1
+        fi
+        return 0
+    fi
+    setsid sh -c 'echo $$ > "$1"; shift; exec "$@"' sh "$RUN/touch-watch.pid" \
+        /usr/bin/python3 "$TOUCH_WATCH" "$TOUCH_CONTROL" \
+        >> "$RUN/touch-watch.log" 2>&1 < /dev/null &
+    sleep 0.2
+    local pid
+    pid=$(read_pid_file "$RUN/touch-watch.pid")
+    if [ -z "$pid" ] || [ ! -e "/proc/$pid" ]; then
+        rm -f "$TOUCH_CONTROL" "$RUN/touch-watch.pid"
+        return 1
+    fi
+    return 0
+}
+
+prepare_microphone() {
+    [ "$MIC" = "1" ] || return 0
+    local fifo
+    for fifo in "$MIC_PCM" "$MIC_DEMAND"; do
+        if { [ -e "$fifo" ] || [ -L "$fifo" ]; } && [ ! -p "$fifo" ]; then
+            err "麦克风路径不是 FIFO: $fifo"
+            return 1
+        fi
+        rm -f "$fifo"
+        if ! mkfifo -m 600 "$fifo"; then
+            err "无法创建麦克风 FIFO: $fifo"
+            return 1
+        fi
+    done
+}
+
+# iOS 的 /var/db/timezone/localtime 指向固件自带的 zoneinfo，`fwprep data` 建成 UTC。
+# 每次启动跟随宿主机 /etc/timezone（Rocknix 的 /etc/localtime 指向 /var/run/localtime），
+# 状态栏和系统时间才与设备本地时间一致。
+sync_timezone() {
+    local zone="" target data link cur
+    if [ -r /etc/timezone ]; then
+        zone=$(tr -d '\r\n' < /etc/timezone 2>/dev/null || true)
+    fi
+    if [ -z "$zone" ] && [ -L /etc/localtime ]; then
+        target=$(readlink /etc/localtime 2>/dev/null || true)
+        case "$target" in
+            */zoneinfo/*) zone=${target#*/zoneinfo/} ;;
+        esac
+    fi
+    [ -n "$zone" ] || return 0
+    case "$zone" in
+        /*|*..*) return 0 ;;
+    esac
+    if ! [[ "$zone" =~ ^[A-Za-z0-9_+.-]+(/[A-Za-z0-9_+.-]+)*$ ]]; then
+        return 0
+    fi
+    data="$ROOT/usr/share/zoneinfo.default/$zone"
+    [ -f "$data" ] || return 0
+    link="$ROOT/private/var/db/timezone/localtime"
+    target="/var/db/timezone/zoneinfo/$zone"
+    cur=$(readlink "$link" 2>/dev/null || true)
+    [ "$cur" = "$target" ] && return 0
+    mkdir -p "$(dirname "$link")" || return 0
+    rm -f "$link.new"
+    ln -s "$target" "$link.new" || return 0
+    mv -f "$link.new" "$link" || return 0
+    printf 'timezone: %s\n' "$zone" >> "$RUN/start.log"
+}
+
+stop_folder() {
+    systemctl stop "$UNIT_FOLDER" >/dev/null 2>&1 || true
+    systemctl reset-failed "$UNIT_FOLDER" >/dev/null 2>&1 || true
+    local pid
+    pid=$(read_pid_file "$RUN/folder.pid")
+    if [ -n "$pid" ] && [ -r "/proc/$pid/cmdline" ] \
+        && tr '\0' ' ' < "/proc/$pid/cmdline" 2>/dev/null | grep -q "idroid-folder"; then
+        kill -TERM "$pid" 2>/dev/null || true
+        sleep 0.1
+        kill -KILL "$pid" 2>/dev/null || true
+    fi
+    rm -f "$RUN/folder.pid" "$FOLDER_SOCKET"
+}
+
+start_folder() {
+    [ -x "$FOLDER_CMD" ] || return 1
+    command -v python3 >/dev/null 2>&1 || return 1
+    mkdir -p "$FOLDER_ROOT" "$RUN" || return 1
+    rm -f "$FOLDER_SOCKET"
+    if [ -x /usr/bin/systemd-run ]; then
+        if ! systemd-run --quiet --unit="$UNIT_FOLDER" --collect \
+            --property=Type=simple \
+            --property="StandardOutput=append:$RUN/folder.log" \
+            --property="StandardError=append:$RUN/folder.log" \
+            --working-directory="$IOS" \
+            /usr/bin/python3 "$FOLDER_CMD" --root "$FOLDER_ROOT" --socket "$FOLDER_SOCKET" \
+            >> "$RUN/start.log" 2>&1; then
+            return 1
+        fi
+        local i unit_pid=""
+        for i in {1..30}; do
+            unit_pid=$(systemctl show -p MainPID --value "$UNIT_FOLDER" 2>/dev/null | tr -cd '0-9')
+            [ -n "$unit_pid" ] && [ "$unit_pid" != "0" ] && break
+            sleep 0.1
+        done
+        if [ -n "$unit_pid" ] && [ "$unit_pid" != "0" ]; then
+            printf '%s\n' "$unit_pid" > "$RUN/folder.pid"
+        fi
+        [ "$(systemctl is-active "$UNIT_FOLDER" 2>/dev/null)" = "active" ] || return 1
+        [ -S "$FOLDER_SOCKET" ] || { sleep 0.2; [ -S "$FOLDER_SOCKET" ]; }
+        return 0
+    fi
+    setsid sh -c 'echo $$ > "$1"; shift; exec "$@"' sh "$RUN/folder.pid" \
+        /usr/bin/python3 "$FOLDER_CMD" --root "$FOLDER_ROOT" --socket "$FOLDER_SOCKET" \
+        >> "$RUN/folder.log" 2>&1 < /dev/null &
+    sleep 0.2
+    local pid
+    pid=$(read_pid_file "$RUN/folder.pid")
+    [ -n "$pid" ] && [ -e "/proc/$pid" ] && [ -S "$FOLDER_SOCKET" ]
+}
+
+cmd_install() {
+    [ -x "$IPA_CMD" ] || { err "缺少 $IPA_CMD(运行 scripts/rocknix/install-guest 安装)"; return 1; }
+    "$IPA_CMD" --ios "$IOS" "$@"
+}
+
+cleanup_start_failure() {
+    local pid pids
+    pids=$(pids_with_exe "$HOST_BIN")
+    for pid in $pids; do kill -KILL "$pid" 2>/dev/null || true; done
+    systemctl stop "$UNIT_GPU" "$UNIT_IOS" >/dev/null 2>&1 || true
+    systemctl reset-failed "$UNIT_GPU" "$UNIT_IOS" >/dev/null 2>&1 || true
+    stop_touch_watch
+    stop_folder
+    rm -f "$RUN/gpu-host.pid" "$RUN/ikernel.pid" "$RUN/battery.sock" "$RUN/wifi.sock" \
+        "$AUDIO_SOCKET" "$VOLUME_SOCKET" "$MIC_PCM" "$MIC_DEMAND"
+}
+
+stop_processes() {
+    local pids pid round i
+    # 先停 gpu-host 窗口:它收到 SIGTERM 会先写 pipeline cache(约 2.5s)。
+    pids=$(pids_with_exe "$HOST_BIN")
+    for pid in $pids; do kill -TERM "$pid" 2>/dev/null || true; done
+    for i in {1..30}; do
+        [ -z "$(pids_with_exe "$HOST_BIN")" ] && break
+        sleep 0.1
+    done
+    for pid in $(pids_with_exe "$HOST_BIN"); do kill -KILL "$pid" 2>/dev/null || true; done
+    systemctl stop "$UNIT_GPU" >/dev/null 2>&1 || true
+    systemctl reset-failed "$UNIT_GPU" >/dev/null 2>&1 || true
+
+    # 再停 ikernel 与全部 guest 子进程(guest 进程的 /proc/<pid>/exe 仍指向 ikernel)。
+    for round in 1 2 3 4 5; do
+        pids=$(pids_with_exe "$IKERNEL")
+        [ -z "$pids" ] && break
+        for pid in $pids; do
+            if [ "$round" -eq 1 ]; then
+                kill -TERM "$pid" 2>/dev/null || true
+            else
+                kill -KILL "$pid" 2>/dev/null || true
+            fi
+        done
+        sleep 0.3
+    done
+    for pid in $(pids_with_exe "$IKERNEL"); do kill -KILL "$pid" 2>/dev/null || true; done
+    systemctl stop "$UNIT_IOS" >/dev/null 2>&1 || true
+    systemctl reset-failed "$UNIT_IOS" >/dev/null 2>&1 || true
+    stop_touch_watch
+    stop_folder
+    rm -f "$RUN/gpu-host.pid" "$RUN/ikernel.pid" "$RUN/battery.sock" "$RUN/wifi.sock" \
+        "$AUDIO_SOCKET" "$VOLUME_SOCKET" "$MIC_PCM" "$MIC_DEMAND"
+}
+
+cmd_stop() {
+    lock_lifecycle
+    local had_focus
+    had_focus=$(focused_app)
+    if [ -z "$(ikernel_pid)" ] && [ -z "$(gpu_host_pid)" ] \
+        && [ -z "$(pids_with_exe "$IKERNEL")" ] && [ -z "$(pids_with_exe "$HOST_BIN")" ]; then
+        stop_touch_watch
+        stop_folder
+        rm -f "$RUN/gpu-host.pid" "$RUN/ikernel.pid" "$RUN/battery.sock" "$RUN/wifi.sock" \
+        "$AUDIO_SOCKET" "$VOLUME_SOCKET" "$MIC_PCM" "$MIC_DEMAND"
+        echo alreadyStopped
+        return 0
+    fi
+    stop_processes
+    if [ "$had_focus" = "idroid" ] || [ "$had_focus" = "reims-vgpu" ]; then
+        focus_dashboard
+    fi
+    echo stopped
+}
+
+cmd_start() {
+    local orientation=landscape
+    while [ $# -gt 0 ]; do
+        case "$1" in
+            --orientation)
+                [ $# -ge 2 ] || { err "--orientation 需要 landscape 或 portrait"; return 2; }
+                orientation=$2
+                shift 2
+                ;;
+            *)
+                err "未知参数: $1"
+                return 2
+                ;;
+        esac
+    done
+    case "$orientation" in
+        landscape|portrait) ;;
+        *) err "--orientation 只接受 landscape 或 portrait: $orientation"; return 2 ;;
+    esac
+
+    lock_lifecycle
+    mkdir -p "$RUN"
+    if [ -n "$(ikernel_pid)" ]; then
+        echo alreadyRunning
+        return 0
+    fi
+    if [ -n "$(pids_with_exe "$IKERNEL")" ] || [ -n "$(pids_with_exe "$HOST_BIN")" ]; then
+        # pid 文件缺失/失效但仍有进程(例如主进程崩溃留下的 guest 子进程):
+        # 先按 exe 清理残留,再重新启动。
+        stop_processes
+    fi
+    if ! install_audio_driver; then
+        err "无法安装 iDroidAudio.driver"
+        return 1
+    fi
+    local missing
+    missing=$(missing_components)
+    if [ -n "$missing" ]; then
+        err "GPU/运行环境不完整,拒绝启动(不提供 CPU 显示):"
+        printf '  %s\n' $missing >&2
+        return 1
+    fi
+
+    # 清理上次异常退出留下的 gpu-host/瞬时 unit,避免 socket/unit 名冲突。
+    local pid
+    for pid in $(pids_with_exe "$HOST_BIN"); do kill -KILL "$pid" 2>/dev/null || true; done
+    systemctl stop "$UNIT_GPU" "$UNIT_IOS" >/dev/null 2>&1 || true
+    systemctl reset-failed "$UNIT_GPU" "$UNIT_IOS" >/dev/null 2>&1 || true
+    stop_touch_watch
+    stop_folder
+    rm -f "$RUN/gpu-host.pid" "$RUN/ikernel.pid" "$RUN/battery.sock" "$RUN/wifi.sock" \
+        "$AUDIO_SOCKET" "$VOLUME_SOCKET" "$MIC_PCM" "$MIC_DEMAND" \
+        "$ROOT/private/var/idroid/home-ready" "$ROOT/private/var/idroid/home-ready.part"
+
+    # 跟随设备本地时区，并刷新 IOKit registry / Wi-Fi 配置(与 boot-display.sh 一致,失败不阻塞启动)。
+    sync_timezone
+    if [ -x "$FWPREP" ]; then
+        local trees=() tree
+        for tree in "$IOS"/DeviceTree*.im4p; do
+            [ -f "$tree" ] && trees+=("$tree") && break
+        done
+        timeout 15 "$FWPREP" registry -root "$ROOT" "${trees[@]}" >> "$RUN/fwprep.log" 2>&1 || true
+        timeout 15 "$FWPREP" wifi -root "$ROOT" >> "$RUN/fwprep.log" 2>&1 || true
+    fi
+
+    local resolution="" modes
+    for modes in /sys/class/drm/card*-"$DRM_OUTPUT"/modes; do
+        [ -r "$modes" ] || continue
+        IFS= read -r resolution < "$modes" || true
+        [ -n "$resolution" ] && break
+    done
+    [ -n "$resolution" ] || resolution="1440x2560"
+    local mode=${resolution%%@*}
+    local rotation=0
+    [ "$orientation" = "landscape" ] && rotation=90
+
+    local host_args=(
+        -v --mode "$mode"
+        --battery-socket "$RUN/battery.sock"
+        --audio-socket "$AUDIO_SOCKET"
+        --volume-socket "$VOLUME_SOCKET"
+        --wifi-socket "$RUN/wifi.sock"
+        --rotation "$rotation"
+        --panel-port "$PANEL_PORT"
+        --touch-transform "$TOUCH_TRANSFORM"
+        --display none
+        "$GPU_SOCKET"
+    )
+    local ik_args=(
+        --root "$ROOT"
+        --panel "$resolution"
+        --audio-socket "$AUDIO_SOCKET"
+        --battery-socket "$RUN/battery.sock"
+        --wifi-socket "$RUN/wifi.sock"
+        --panel-port "$PANEL_PORT"
+        --refresh 60
+        --gpu "$GPU_SOCKET"
+        --gpu-not cameracaptured
+        --guest-env CA_DISABLE_PRECOMPILED_PIPELINES=1
+        --guest-env CA_DISABLE_COMPRESSED_CG_IMAGES=1
+        --guest-env RB_DISABLE_GPU=1
+        --guest-env CA_DISABLE_COMPUTE_BLUR=1
+        --guest-env CA_DISABLE_BACKDROP_COMPUTE=1
+        --log load,missing
+        /sbin/launchd
+    )
+
+    if [ "$MIC" = "1" ]; then
+        host_args+=(--mic-dir "$IOS" --mic-control "$TOUCH_CONTROL")
+    fi
+    if ! prepare_microphone; then
+        cleanup_start_failure
+        return 1
+    fi
+
+    local touch_unit_args=()
+    local touch_host_env=()
+    if start_touch_watch; then
+        touch_unit_args=(--setenv="IDROID_TOUCH_CONTROL=$TOUCH_CONTROL")
+        touch_host_env=("IDROID_TOUCH_CONTROL=$TOUCH_CONTROL")
+    fi
+    if ! start_folder; then
+        printf 'folder service failed to start\n' >> "$RUN/start.log"
+    fi
+
+    local unit_pid=""
+    if [ -x /usr/bin/systemd-run ]; then
+        if ! systemd-run --quiet --unit="$UNIT_GPU" --collect \
+            --property=Type=simple \
+            --property="StandardOutput=append:$VIEWER_LOG" \
+            --property="StandardError=append:$VIEWER_LOG" \
+            --working-directory="$IOS" \
+            --setenv=XDG_RUNTIME_DIR="$XDG_RUNTIME_DIR" \
+            --setenv=WAYLAND_DISPLAY="$WAYLAND_DISPLAY" \
+            --setenv=SDL_VIDEO_DRIVER=wayland \
+            --setenv=SDL_VIDEO_WAYLAND_APP_ID=idroid \
+            --setenv=REIMS_VGPU_WINDOW_BORDERLESS=1 \
+            --setenv=IR3_SHADER_DEBUG="${IR3_SHADER_DEBUG:-nodescprefetch}" \
+            "${touch_unit_args[@]}" \
+            /usr/bin/env -u LD_LIBRARY_PATH "$HOST_BIN" "${host_args[@]}" \
+            >> "$RUN/start.log" 2>&1; then
+            err "systemd-run 启动 gpu-host 失败"
+            tail -n 20 "$RUN/start.log" >&2 2>/dev/null || true
+            cleanup_start_failure
+            return 1
+        fi
+        local i
+        for i in {1..30}; do
+            unit_pid=$(systemctl show -p MainPID --value "$UNIT_GPU" 2>/dev/null | tr -cd '0-9')
+            [ -n "$unit_pid" ] && [ "$unit_pid" != "0" ] && break
+            sleep 0.1
+        done
+        if [ -n "$unit_pid" ] && [ "$unit_pid" != "0" ]; then
+            printf '%s\n' "$unit_pid" > "$RUN/gpu-host.pid"
+        fi
+    else
+        setsid sh -c 'echo $$ > "$1"; shift; exec "$@"' sh "$RUN/gpu-host.pid" \
+            /usr/bin/env -u LD_LIBRARY_PATH "IR3_SHADER_DEBUG=${IR3_SHADER_DEBUG:-nodescprefetch}" "${touch_host_env[@]}" "$HOST_BIN" "${host_args[@]}" \
+            >> "$VIEWER_LOG" 2>&1 < /dev/null &
+    fi
+
+    local listening=0
+    local i
+    for i in {1..100}; do
+        pid=$(read_pid_file "$RUN/gpu-host.pid")
+        if [ -n "$pid" ]; then
+            if [ ! -e "/proc/$pid" ]; then
+                break
+            fi
+            # systemd-run 的 ExecStart 经 /usr/bin/env 再 exec gpu-host,MainPID
+            # 刚写入时可能仍指向 env;等它 exec 完并监听 socket。
+            if pid_matches "$pid" "$HOST_BIN" && gpu_socket_listening; then
+                listening=1
+                break
+            fi
+        fi
+        sleep 0.1
+    done
+    if [ "$listening" -ne 1 ]; then
+        err "gpu-host 启动失败(未监听 $GPU_SOCKET)"
+        tail -n 20 "$VIEWER_LOG" >&2 2>/dev/null || true
+        cleanup_start_failure
+        return 1
+    fi
+
+    if [ -x /usr/bin/systemd-run ]; then
+        if ! systemd-run --quiet --unit="$UNIT_IOS" --collect \
+            --property=Type=simple \
+            --property="StandardOutput=append:$BOOT_LOG" \
+            --property="StandardError=append:$BOOT_LOG" \
+            --working-directory="$IOS" \
+            --setenv=XDG_RUNTIME_DIR="$XDG_RUNTIME_DIR" \
+            /usr/bin/env -u LD_LIBRARY_PATH "$IKERNEL" "${ik_args[@]}" \
+            >> "$RUN/start.log" 2>&1; then
+            err "systemd-run 启动 ikernel 失败"
+            tail -n 20 "$RUN/start.log" >&2 2>/dev/null || true
+            cleanup_start_failure
+            return 1
+        fi
+        unit_pid=""
+        for i in {1..30}; do
+            unit_pid=$(systemctl show -p MainPID --value "$UNIT_IOS" 2>/dev/null | tr -cd '0-9')
+            [ -n "$unit_pid" ] && [ "$unit_pid" != "0" ] && break
+            sleep 0.1
+        done
+        if [ -n "$unit_pid" ] && [ "$unit_pid" != "0" ]; then
+            printf '%s\n' "$unit_pid" > "$RUN/ikernel.pid"
+        fi
+    else
+        setsid sh -c 'echo $$ > "$1"; shift; exec "$@"' sh "$RUN/ikernel.pid" \
+            /usr/bin/env -u LD_LIBRARY_PATH "$IKERNEL" "${ik_args[@]}" \
+            >> "$BOOT_LOG" 2>&1 < /dev/null &
+    fi
+    local alive=0
+    for i in {1..30}; do
+        pid=$(read_pid_file "$RUN/ikernel.pid")
+        if [ -n "$pid" ] && pid_matches "$pid" "$IKERNEL"; then
+            alive=1
+            break
+        fi
+        sleep 0.1
+    done
+    if [ "$alive" -ne 1 ]; then
+        err "ikernel 启动失败(进程未存活)"
+        tail -n 20 "$BOOT_LOG" >&2 2>/dev/null || true
+        cleanup_start_failure
+        return 1
+    fi
+    echo started
+    return 0
+}
+
+# ---- 状态 ------------------------------------------------------------------
+
+status_json() {
+    local orient ipid gpid running=false gpu=false window=false panel=false active="" available_json
+    orient=$(config_orientation)
+    ipid=$(ikernel_pid || true)
+    gpid=$(gpu_host_pid || true)
+    [ -n "$ipid" ] && running=true
+    [ -n "$gpid" ] && gpu=true
+    if [ "$gpu" = true ]; then
+        [ "$(window_state)" = "visible" ] && window=true
+        active=$(gpu_active_orientation "$gpid")
+    fi
+    panel_listening && panel=true
+    if available; then available_json=true; else available_json=false; fi
+    jq -n \
+        --argjson available "$available_json" \
+        --argjson running "$running" \
+        --argjson gpu_host "$gpu" \
+        --argjson window "$window" \
+        --argjson panel_listening "$panel" \
+        --arg orientation "$orient" \
+        --arg active "$active" \
+        --arg ipid "$ipid" \
+        --arg gpid "$gpid" \
+        --arg root "$ROOT" \
+        --arg log "$BOOT_LOG" \
+        '{
+            available: $available,
+            running: $running,
+            gpu_host: $gpu_host,
+            window: $window,
+            panel_listening: $panel_listening,
+            orientation: $orientation,
+            active_orientation: (if $active == "" then null else $active end),
+            pid: (if $ipid == "" then null else ($ipid | tonumber) end),
+            gpu_host_pid: (if $gpid == "" then null else ($gpid | tonumber) end),
+            root: $root,
+            log: $log
+        }'
+}
+
+cmd_status() {
+    if [ "${1:-}" = "--json" ]; then
+        status_json
+        return 0
+    fi
+    local orient ipid gpid
+    orient=$(config_orientation)
+    ipid=$(ikernel_pid || true)
+    gpid=$(gpu_host_pid || true)
+    echo "available: $(available && echo true || echo false)"
+    echo "running: $([ -n "$ipid" ] && echo true || echo false)"
+    echo "gpu_host: $([ -n "$gpid" ] && echo true || echo false)"
+    echo "window: $([ "$(window_state)" = "visible" ] && echo true || echo false)"
+    echo "panel_listening: $(panel_listening && echo true || echo false)"
+    echo "orientation: $orient"
+    echo "active_orientation: $([ -n "$gpid" ] && gpu_active_orientation "$gpid" || echo '')"
+    [ -n "$ipid" ] && echo "pid: $ipid"
+    [ -n "$gpid" ] && echo "gpu_host_pid: $gpid"
+    echo "root: $ROOT"
+    echo "log: $BOOT_LOG"
+}
+
+usage() {
+    cat <<'EOF'
+用法: idroid <命令>
+  start [--orientation landscape|portrait]   启动 iOS + gpu-host(GPU 不可用即失败)
+  stop                                       停止 iOS、gpu-host 和窗口
+  show                                       把 iDroid 窗口全屏并聚焦
+  hide                                       把 iDroid 窗口移入 scratchpad(继续运行)
+  toggle                                     show/hide
+  status [--json]                            状态(含配置方向与生效方向)
+  install [--helper] <file.ipa>              把 IPA(或随包 Install.app)排入 iOS 安装队列
+EOF
+}
+
+cmd=${1:-}
+[ $# -gt 0 ] && shift
+case "$cmd" in
+    start) cmd_start "$@" ;;
+    stop) [ $# -eq 0 ] || { usage >&2; exit 2; }; cmd_stop ;;
+    show) [ $# -eq 0 ] || { usage >&2; exit 2; }; do_show ;;
+    hide) [ $# -eq 0 ] || { usage >&2; exit 2; }; do_hide ;;
+    toggle)
+        [ $# -eq 0 ] || { usage >&2; exit 2; }
+        state=$(window_state)
+        case "$state" in
+            visible) do_hide || exit 1; echo hidden ;;
+            hidden|scratchpad) do_show || exit 1; echo visible ;;
+            *) err "iDroid 窗口未运行"; exit 1 ;;
+        esac
+        ;;
+    status) cmd_status "$@" ;;
+    install) cmd_install "$@" ;;
+    -h|--help|help) usage ;;
+    "") usage >&2; exit 2 ;;
+    *) err "未知命令: $cmd"; usage >&2; exit 2 ;;
+esac
