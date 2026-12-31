@@ -6057,6 +6057,7 @@ int main(int argc, char** argv) {
   const char* touch_control = nullptr;
   int touch_transform = 270;
   int display_rotation = 0;
+  int sensor_orientation = 0;
   int screen_width = 0, screen_height = 0;
   if (const char* env = getenv("IDROID_TOUCH_CONTROL")) {
     if (*env) touch_control = env;
@@ -6155,6 +6156,12 @@ int main(int argc, char** argv) {
         fprintf(stderr, "gpu-host: --screen takes WxH\n");
         return 2;
       }
+    } else if (!strcmp(argv[arg], "--sensor-orientation") && arg + 1 < argc) {
+      sensor_orientation = atoi(argv[++arg]);
+      if (sensor_orientation < 1 || sensor_orientation > 6) {
+        fprintf(stderr, "gpu-host: --sensor-orientation takes 1 to 6\n");
+        return 2;
+      }
 #endif
     } else {
       break;
@@ -6205,7 +6212,9 @@ int main(int argc, char** argv) {
             "                   (default: always grab; IDROID_TOUCH_CONTROL sets the path)\n"
             "  --touch-transform DEG  rotation in degrees for touches (default 270)\n"
             "  --rotation DEG   rotate the display counter-clockwise by 0, 90, 180 or 270 degrees,\n"
-            "                   with its touches and the guest's orientation (default 0)\n"
+            "                   with its touches (default 0)\n"
+            "  --sensor-orientation N  the guest orientation sensor's value (1 to 6; default:\n"
+            "                   from --rotation: 1 for 0, 3 for 90, 2 for 180, 4 for 270)\n"
             "  --screen WxH     the output's logical size: touches map through the fitted frame\n"
 #endif
             );
@@ -6285,7 +6294,7 @@ int main(int argc, char** argv) {
     auto* touch = new LinuxTouchLink(say, panel_port, touch_device ? touch_device : "", touch_transform,
                                      display_rotation, touch_control ? touch_control : "",
                                      static_cast<int>(mode_width), static_cast<int>(mode_height),
-                                     screen_width, screen_height);
+                                     screen_width, screen_height, sensor_orientation);
     touch->start();
   }
 #endif

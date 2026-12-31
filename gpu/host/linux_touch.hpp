@@ -38,7 +38,7 @@ class LinuxTouchLink {
 
   LinuxTouchLink(Say say, int panel_port, std::string device, int transform, int rotation,
                  std::string control_path = "", int panel_width = 0, int panel_height = 0,
-                 int screen_width = 0, int screen_height = 0)
+                 int screen_width = 0, int screen_height = 0, int sensor_orientation = 0)
       : say_(say),
         port_(panel_port),
         device_(std::move(device)),
@@ -49,7 +49,9 @@ class LinuxTouchLink {
         panel_height_(panel_height),
         screen_width_(screen_width),
         screen_height_(screen_height) {
-    orientation_ = orientation_for_rotation(rotation_);
+    orientation_ = sensor_orientation >= 1 && sensor_orientation <= 6
+                       ? static_cast<uint32_t>(sensor_orientation)
+                       : orientation_for_rotation(rotation_);
   }
 
   void start() { std::thread([this] { run(); }).detach(); }

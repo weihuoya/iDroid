@@ -698,14 +698,16 @@ cmd_start() {
     [ -n "$resolution" ] || resolution="1440x2560"
     local native=${resolution%%@*}
     local native_w=${native%x*} native_h=${native#*x}
-    # The guest panel is the display's native geometry rotated with the desktop: landscape is
-    # the swapped mode, portrait the panel's own. Each renders natively in iOS, so apps do
-    # not follow the orientation sensor and the rotated window path is not needed.
+    # The handheld's horizontal use is a landscape screen; its vertical use is the same
+    # screen turned 90 degrees. The guest always boots the panel's native portrait phone
+    # geometry so iOS lays out like a phone: landscape fits that portrait frame upright,
+    # centred in the landscape output with black bars left and right; portrait rotates the
+    # same frame counter-clockwise to fill the landscape output, so it is upright and
+    # full-screen when the handheld is held vertically.
     local screen="${native_h}x${native_w}"
     local panel=$native
-    if [ "$orientation" = "landscape" ]; then
-        panel="${native_h}x${native_w}"
-    fi
+    local rotation=0
+    [ "$orientation" = "portrait" ] && rotation=90
 
     local host_args=(
         -v --mode "$panel"
@@ -714,7 +716,8 @@ cmd_start() {
         --volume-socket "$VOLUME_SOCKET"
         --wifi-socket "$RUN/wifi.sock"
         --screen "$screen"
-        --rotation 0
+        --rotation "$rotation"
+        --sensor-orientation 1
         --panel-port "$PANEL_PORT"
         --touch-transform "$TOUCH_TRANSFORM"
         --display none
@@ -759,7 +762,7 @@ cmd_start() {
     # the fullscreen window out directly instead of compositing it.
     host_env_args+=(--setenv=vk_wsi_wayland_prerotate=270)
     host_env_setsid+=("vk_wsi_wayland_prerotate=270")
-    if [ "$orientation" != "landscape" ]; then
+    if [ "$orientation" = "landscape" ]; then
         # Fit the portrait frame centred in the landscape output instead of stretching it.
         host_env_args+=(--setenv=REIMS_VGPU_WINDOW_FIT=1)
         host_env_setsid+=("REIMS_VGPU_WINDOW_FIT=1")
