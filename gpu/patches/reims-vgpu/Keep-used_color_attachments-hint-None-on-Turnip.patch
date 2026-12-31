@@ -1,0 +1,29 @@
+From 0000000000000000000000000000000000000000 Mon Sep 17 00:00:00 2001
+From: iDroid <idroid@localhost>
+Date: Thu, 31 Dec 2026 13:34:52 +0800
+Subject: [PATCH] Keep used_color_attachments hint None on Turnip
+
+Leaving RenderPassDescriptor.used_color_attachments at None prevents
+Pass::prune_unused_memoryless and trimmed pipeline variants from dropping
+trailing Memoryless attachments. On SM8550 Turnip (Mesa 26.2.4), enabling the
+forwarded hint from acbb79d0 (#5504) causes intermittent Home Screen icon
+textures to render only their top half with misplaced fragments.
+
+Signed-off-by: iDroid <idroid@localhost>
+---
+ crates/reims-vgpu-vulkan/src/rt_platform/descriptor.rs | 2 +-
+ 1 file changed, 1 insertion(+), 1 deletion(-)
+
+diff --git a/crates/reims-vgpu-vulkan/src/rt_platform/descriptor.rs b/crates/reims-vgpu-vulkan/src/rt_platform/descriptor.rs
+index cdf5882394443f7699294832a69452a7153ea844..fea1ca06f95c47f5688fba82f9cb57b54fe5f663 100644
+--- a/crates/reims-vgpu-vulkan/src/rt_platform/descriptor.rs
++++ b/crates/reims-vgpu-vulkan/src/rt_platform/descriptor.rs
+@@ -298,7 +298,7 @@ impl RenderPassDesc<'_, RtPlatform> {
+         };
+         out.render_area_hint = self.render_area_hint;
+         out.prefer_own_inputs = self.prefer_own_inputs;
+-        out.used_color_attachments = self.used_color_attachments;
++        out.used_color_attachments = None;
+         Ok(out)
+     }
+ 

@@ -73,3 +73,4 @@ bundle-initLimits-fills-the-limits-table-where-the-d.patch
 Display-rotate-the-window-s-picture-by-REIMS_VGPU_WI.patch
 Report-window-display-state-to-hosts.patch
 bug-Display-wait-for-rotated-presents-to-complete.patch
+Keep-used_color_attachments-hint-None-on-Turnip.patch
