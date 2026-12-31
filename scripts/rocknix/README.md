@@ -23,6 +23,33 @@ to `/storage/iDroid/shared` (create files there to see them in iOS's Files app u
 iDroid/Android provider); override it with `IDROID_FOLDER_ROOT` before `idroid start`. Files
 placed there are read-only in Files, matching the Android port's folder provider.
 
+## Orientation and direct scanout
+
+`idroid start --orientation landscape|portrait` (or the rockdash startup orientation when no
+argument is given) boots the guest panel at the selected orientation's own geometry instead
+of rotating the picture in the GPU host:
+
+- **landscape**: guest `--panel` and `gpu-host --mode` are the DRM panel's native `1440x2560`
+  turned with the desktop (`2560x1440`), so SpringBoard and apps lay out natively in
+  landscape; no app follows the orientation sensor. `gpu-host` gets
+  `vk_wsi_wayland_prerotate=270` (Mesa Turnip's `VK_QCOM_rotated_copy_commands` WSI
+  pre-rotation for sway's 90-degree output), so the fullscreen window's swapchain buffers are
+  in the panel's `1440x2560` scanout orientation and sway **direct-scans them out**: in
+  `/sys/kernel/debug/dri/0/state` the active primary-plane framebuffer is `gpu-host`'s
+  Vulkan swapchain BO (size `1440x2560`, vmas in `gpu-host`/`sway`/`mdp_kms`), not a sway
+  composite. Rocknix's `WLR_OUTPUT_ROTATE_PLANE_MAX_HEIGHT=1088` cannot plane-rotate a
+  1440-line frame; WSI pre-rotation is the intended path at 1440p.
+- **portrait**: guest `--panel` and `--mode` are the native `1440x2560`; the window
+  remains the landscape output, so `REIMS_VGPU_WINDOW_FIT=1` fits the portrait frame
+  upright and centred in the `2560x1440` window with black bars (render pass clears the
+  rest), and `gpu-host --screen 2560x1440` maps touches through the same fitted rectangle.
+  The orientation sensor stays portrait, so apps render natively in portrait.
+
+`idroid status` reports the active mode from `IDROID_ORIENTATION` in the host environment.
+Direct scanout applies to the fullscreen landscape window; portrait's pillarboxed picture is
+composited, and switching orientation re-creates the guest display mode (MobileGestalt cache
+refresh on the first boot after a switch).
+
 ## Guest helpers, IPA installation and timezone
 
 Build and publish the iOS guest helpers on the Xcode runner (no local toolchain):
@@ -31,19 +58,20 @@ Build and publish the iOS guest helpers on the Xcode runner (no local toolchain)
 gh workflow run rocknix-guest.yml --ref main
 ```
 
-The workflow runs `scripts/build-installer.sh` and `scripts/build-dns.sh` and uploads
+The workflow runs `scripts/build-installer.sh` and `scripts/build-daemon.sh` and uploads
 `idroid-rocknix-guest-arm64e.tar.gz` to the rolling `rocknix-gpu` prerelease. It carries:
 
-- `usr/libexec/idroid-installd` — IPA installer daemon (`dev.idroid.installd` job is already
-  in the root's launchd cache); creates containers, ad-hoc signs and registers apps.
-- `usr/libexec/idroid-dns` — IPv4 DNS bridge (`dev.idroid.dns` job, publishes
-  `com.apple.dnssd.service`).
+- `usr/libexec/idroid-daemon` — unified guest daemon (embedded IPA installer, DNS bridge,
+  location/cellular bridges, Home Screen readiness and orientation-lock bridges); replaces
+  the legacy `idroid-installd`/`idroid-dns` jobs (`fwprep job` updates the launchd cache).
 - `usr/libexec/idroid-status-bar.dylib` — SpringBoard status bar / Home Screen layout /
   icon editing/keeping adapter for panels no iPhone has (injected by `kernel/proc.cpp`).
 - `usr/libexec/idroid-map-snapshot.dylib` — in-process MapKit Maps widget snapshots.
 - `guest/share/Payload/Install.app` — the iDroid assistant app with the IPA share sheet,
   Files provider extension (`Folder.appex`, needs `folder-provider/Folder` beside the guest
   root and the host `idroid-folder` service) and clipboard helper.
+- `guest/iDroidAudio.driver` — the current speaker/haptics driver (`idroid start` copies it
+  into the guest root each boot).
 
 Deploy and install on the device (stop iDroid first):
 
@@ -55,11 +83,13 @@ scripts/rocknix/install-guest /path/to/idroid-rocknix-guest-arm64e.tar.gz
 /storage/iDroid/bin/idroid start
 ```
 
-`install-guest` installs the four `/usr/libexec` files, replaces `guest/share/Payload`,
-copies `Folder.appex/Folder` to `/storage/iDroid/folder-provider/Folder` (kernel
-`folder_provider()` compares the guest executable against it byte-for-byte), updates the
-control scripts in `/storage/iDroid/bin`, and queues `Install.app` to
-`root/private/var/mobile/Media/iDroidInbox` so `idroid-installd` registers it on boot.
+`install-guest` installs the three `/usr/libexec` files (and removes the retired legacy
+daemons), replaces `guest/share/Payload`, copies `Folder.appex/Folder` to
+`/storage/iDroid/folder-provider/Folder` (kernel `folder_provider()` compares the guest
+executable against it byte-for-byte), updates the control scripts in `/storage/iDroid/bin`,
+runs `fwprep job` to register the unified daemon in the launchd cache and refresh the shared
+cache patches, and queues `Install.app` to `root/private/var/mobile/Media/iDroidInbox` so
+`idroid-daemon` registers it on boot.
 
 Install an unencrypted IPA at any time (iOS running or stopped; stopped systems scan the
 inbox on boot):
@@ -76,7 +106,8 @@ needs `--helper`.
 `idroid start` sets `root/private/var/db/timezone/localtime` from the host's
 `/etc/timezone` (fallback: the `/etc/localtime` zoneinfo name) before booting, so the iOS
 clock and status bar follow the device's local timezone instead of the UTC `fwprep data`
-leaves behind. It also removes the installer's `home-ready` marker from the previous boot.
+leaves behind. It runs `fwprep job` before `fwprep registry`/`wifi` (as the Android app
+does before every boot) and removes the daemon's `home-ready` marker from the previous boot.
 
 ### Verification
 
@@ -84,7 +115,7 @@ On the device after `idroid start` and waiting for the Home Screen:
 
 1. `idroid status` reports `running: true`, `gpu_host: true`, `panel_listening: true`; the
    panel/`grim` clock matches `date` local time, not UTC.
-2. `ps -eo comm | grep -E 'idroid-installd|idroid-dns'` shows both daemons, and
+2. `ps -eo comm | grep idroid-daemon` shows the daemon, and
    `root/private/var/mobile/Media/iDroidInbox/.wake` exists.
 3. `root/usr/libexec/idroid-status-bar.dylib` is mapped in SpringBoard
    (`grep idroid-status-bar /proc/<SpringBoard host pid>/maps`); Home Screen, paging, edit

@@ -37,13 +37,18 @@ class LinuxTouchLink {
   using Say = void (*)(const char* fmt, ...);
 
   LinuxTouchLink(Say say, int panel_port, std::string device, int transform, int rotation,
-                 std::string control_path = "")
+                 std::string control_path = "", int panel_width = 0, int panel_height = 0,
+                 int screen_width = 0, int screen_height = 0)
       : say_(say),
         port_(panel_port),
         device_(std::move(device)),
         transform_(((transform % 360) + 360) % 360),
         rotation_(((rotation % 360) + 360) % 360),
-        control_path_(std::move(control_path)) {
+        control_path_(std::move(control_path)),
+        panel_width_(panel_width),
+        panel_height_(panel_height),
+        screen_width_(screen_width),
+        screen_height_(screen_height) {
     orientation_ = orientation_for_rotation(rotation_);
   }
 
@@ -187,19 +192,35 @@ class LinuxTouchLink {
       screen_u = raw_u;
       screen_v = raw_v;
     }
+    float panel_u, panel_v;
     if (rotation_ == 90) {
-      *u = 1.0f - screen_v;
-      *v = screen_u;
+      panel_u = 1.0f - screen_v;
+      panel_v = screen_u;
     } else if (rotation_ == 180) {
-      *u = 1.0f - screen_u;
-      *v = 1.0f - screen_v;
+      panel_u = 1.0f - screen_u;
+      panel_v = 1.0f - screen_v;
     } else if (rotation_ == 270) {
-      *u = screen_v;
-      *v = 1.0f - screen_u;
+      panel_u = screen_v;
+      panel_v = 1.0f - screen_u;
     } else {
-      *u = screen_u;
-      *v = screen_v;
+      panel_u = screen_u;
+      panel_v = screen_v;
     }
+    if (rotation_ == 0 && screen_width_ > 0 && screen_height_ > 0 && panel_width_ > 0 &&
+        panel_height_ > 0) {
+      // The sink fits the guest frame inside the output, centred: map the screen's point
+      // through that rectangle.
+      const double sw = screen_width_, sh = screen_height_;
+      const double pw = panel_width_, ph = panel_height_;
+      const double scale = std::min(sw / pw, sh / ph);
+      const double cw = pw * scale, ch = ph * scale;
+      const double ox = (sw - cw) / 2, oy = (sh - ch) / 2;
+      const double px = screen_u * sw, py = screen_v * sh;
+      panel_u = static_cast<float>((px - ox) / cw);
+      panel_v = static_cast<float>((py - oy) / ch);
+    }
+    *u = panel_u < 0.0f ? 0.0f : panel_u > 1.0f ? 1.0f : panel_u;
+    *v = panel_v < 0.0f ? 0.0f : panel_v > 1.0f ? 1.0f : panel_v;
   }
 
   bool send_orientation(int fd, bool seed) {
@@ -559,6 +580,7 @@ class LinuxTouchLink {
   bool first_touch_ = true;
   bool orientation_logged_ = false;
   int32_t x_min_ = 0, x_max_ = 1, y_min_ = 0, y_max_ = 1;
+  int panel_width_ = 0, panel_height_ = 0, screen_width_ = 0, screen_height_ = 0;
   bool logged_down_ = false;
   bool logged_up_ = false;
 };

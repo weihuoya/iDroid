@@ -1,10 +1,10 @@
 # SPDX-License-Identifier: GPL-3.0-or-later
 #
 # Builds the iOS guest helpers for the Rocknix/SM8550 port on the Xcode runner and publishes
-# them to the rolling rocknix-gpu prerelease: the IPA installer, the DNS bridge, the status
-# bar/Home Screen adapter, the Maps widget snapshot adapter, and the Install.app share/Files
-# helper. The Linux gpu-host is built by rocknix-gpu.yml; the audio driver by
-# rocknix-guest-audio.yml.
+# them to the rolling rocknix-gpu prerelease: the unified guest daemon (IPA installer, DNS
+# bridge, location/cellular/accessibility/orientation bridges), the status bar/Home Screen
+# adapter, the Maps widget snapshot adapter, and the Install.app share/Files helper. The
+# Linux gpu-host is built by rocknix-gpu.yml; the audio driver by rocknix-guest-audio.yml.
 name: Rocknix Guest (iOS arm64e)
 
 on:
@@ -35,24 +35,25 @@ jobs:
       - name: Build guest helpers
         run: |
           scripts/build-installer.sh
-          scripts/build-dns.sh
+          scripts/build-daemon.sh
+          scripts/build-audio.sh
 
       - name: Package
         run: |
           set -eux
-          test -f build/guest-installer/idroid-installd
+          test -x build/guest-daemon/idroid-daemon
           test -f build/guest-installer/idroid-status-bar.dylib
           test -f build/guest-installer/idroid-map-snapshot.dylib
-          test -f build/guest-dns/idroid-dns
           test -x build/guest-installer/share/Payload/Install.app/Install
           test -x build/guest-installer/share/Payload/Install.app/PlugIns/Folder.appex/Folder
+          test -x build/guest-audio/iDroidAudio.driver/iDroidAudio
           rm -rf out pkg
           mkdir -p pkg/usr/libexec pkg/guest/share out
-          cp build/guest-installer/idroid-installd pkg/usr/libexec/
+          cp build/guest-daemon/idroid-daemon pkg/usr/libexec/
           cp build/guest-installer/idroid-status-bar.dylib pkg/usr/libexec/
           cp build/guest-installer/idroid-map-snapshot.dylib pkg/usr/libexec/
-          cp build/guest-dns/idroid-dns pkg/usr/libexec/
           cp -R build/guest-installer/share/Payload pkg/guest/share/
+          cp -R build/guest-audio/iDroidAudio.driver pkg/guest/
           cp LICENSE pkg/
           chmod 755 pkg/usr/libexec/*
           tar -czf out/idroid-rocknix-guest-arm64e.tar.gz -C pkg usr guest LICENSE

@@ -155,12 +155,16 @@ gpu_socket_listening() {
 }
 
 gpu_active_orientation() {
-    local pid=$1 deg="" args envs
+    local pid=$1 deg="" args envs active=""
     [ -n "$pid" ] || return 0
+    envs=$(tr '\0' '\n' < "/proc/$pid/environ" 2>/dev/null)
+    active=$(printf '%s\n' "$envs" | sed -n 's/^IDROID_ORIENTATION=//p' | head -n 1)
+    case "$active" in
+        landscape|portrait) echo "$active"; return ;;
+    esac
     args=$(tr '\0' '\n' < "/proc/$pid/cmdline" 2>/dev/null)
     deg=$(printf '%s\n' "$args" | awk 'prev=="--rotation" { print; exit } { prev=$0 }')
     if [ -z "$deg" ]; then
-        envs=$(tr '\0' '\n' < "/proc/$pid/environ" 2>/dev/null)
         deg=$(printf '%s\n' "$envs" | sed -n 's/^REIMS_VGPU_WINDOW_ROTATION=//p' | head -n 1)
     fi
     case "$deg" in
@@ -616,7 +620,7 @@ cmd_stop() {
 }
 
 cmd_start() {
-    local orientation=landscape
+    local orientation=""
     while [ $# -gt 0 ]; do
         case "$1" in
             --orientation)
@@ -630,6 +634,9 @@ cmd_start() {
                 ;;
         esac
     done
+    if [ -z "$orientation" ]; then
+        orientation=$(config_orientation)
+    fi
     case "$orientation" in
         landscape|portrait) ;;
         *) err "--orientation 只接受 landscape 或 portrait: $orientation"; return 2 ;;
@@ -672,6 +679,8 @@ cmd_start() {
     # 跟随设备本地时区，并刷新 IOKit registry / Wi-Fi 配置(与 boot-display.sh 一致,失败不阻塞启动)。
     sync_timezone
     if [ -x "$FWPREP" ]; then
+        # 与 Android 启动器一致：每次启动刷新 launchd job 缓存和共享缓存补丁。
+        timeout 120 "$FWPREP" job -root "$ROOT" >> "$RUN/fwprep.log" 2>&1 || true
         local trees=() tree
         for tree in "$IOS"/DeviceTree*.im4p; do
             [ -f "$tree" ] && trees+=("$tree") && break
@@ -687,17 +696,25 @@ cmd_start() {
         [ -n "$resolution" ] && break
     done
     [ -n "$resolution" ] || resolution="1440x2560"
-    local mode=${resolution%%@*}
-    local rotation=0
-    [ "$orientation" = "landscape" ] && rotation=90
+    local native=${resolution%%@*}
+    local native_w=${native%x*} native_h=${native#*x}
+    # The guest panel is the display's native geometry rotated with the desktop: landscape is
+    # the swapped mode, portrait the panel's own. Each renders natively in iOS, so apps do
+    # not follow the orientation sensor and the rotated window path is not needed.
+    local screen="${native_h}x${native_w}"
+    local panel=$native
+    if [ "$orientation" = "landscape" ]; then
+        panel="${native_h}x${native_w}"
+    fi
 
     local host_args=(
-        -v --mode "$mode"
+        -v --mode "$panel"
         --battery-socket "$RUN/battery.sock"
         --audio-socket "$AUDIO_SOCKET"
         --volume-socket "$VOLUME_SOCKET"
         --wifi-socket "$RUN/wifi.sock"
-        --rotation "$rotation"
+        --screen "$screen"
+        --rotation 0
         --panel-port "$PANEL_PORT"
         --touch-transform "$TOUCH_TRANSFORM"
         --display none
@@ -705,7 +722,7 @@ cmd_start() {
     )
     local ik_args=(
         --root "$ROOT"
-        --panel "$resolution"
+        --panel "$panel"
         --audio-socket "$AUDIO_SOCKET"
         --battery-socket "$RUN/battery.sock"
         --wifi-socket "$RUN/wifi.sock"
@@ -736,6 +753,18 @@ cmd_start() {
         touch_unit_args=(--setenv="IDROID_TOUCH_CONTROL=$TOUCH_CONTROL")
         touch_host_env=("IDROID_TOUCH_CONTROL=$TOUCH_CONTROL")
     fi
+    local host_env_args=(--setenv="IDROID_ORIENTATION=$orientation")
+    local host_env_setsid=("IDROID_ORIENTATION=$orientation")
+    if [ "$orientation" = "landscape" ]; then
+        # Mesa WSI pre-rotates the swapchain into the panel's orientation, so sway can scan
+        # the fullscreen window out directly instead of compositing it.
+        host_env_args+=(--setenv=vk_wsi_wayland_prerotate=270)
+        host_env_setsid+=("vk_wsi_wayland_prerotate=270")
+    else
+        # Fit the portrait frame centred in the landscape output instead of stretching it.
+        host_env_args+=(--setenv=REIMS_VGPU_WINDOW_FIT=1)
+        host_env_setsid+=("REIMS_VGPU_WINDOW_FIT=1")
+    fi
     if ! start_folder; then
         printf 'folder service failed to start\n' >> "$RUN/start.log"
     fi
@@ -753,6 +782,7 @@ cmd_start() {
             --setenv=SDL_VIDEO_WAYLAND_APP_ID=idroid \
             --setenv=REIMS_VGPU_WINDOW_BORDERLESS=1 \
             --setenv=IR3_SHADER_DEBUG="${IR3_SHADER_DEBUG:-nodescprefetch}" \
+            "${host_env_args[@]}" \
             "${touch_unit_args[@]}" \
             /usr/bin/env -u LD_LIBRARY_PATH "$HOST_BIN" "${host_args[@]}" \
             >> "$RUN/start.log" 2>&1; then
@@ -772,7 +802,7 @@ cmd_start() {
         fi
     else
         setsid sh -c 'echo $$ > "$1"; shift; exec "$@"' sh "$RUN/gpu-host.pid" \
-            /usr/bin/env -u LD_LIBRARY_PATH "IR3_SHADER_DEBUG=${IR3_SHADER_DEBUG:-nodescprefetch}" "${touch_host_env[@]}" "$HOST_BIN" "${host_args[@]}" \
+            /usr/bin/env -u LD_LIBRARY_PATH "IR3_SHADER_DEBUG=${IR3_SHADER_DEBUG:-nodescprefetch}" "${host_env_setsid[@]}" "${touch_host_env[@]}" "$HOST_BIN" "${host_args[@]}" \
             >> "$VIEWER_LOG" 2>&1 < /dev/null &
     fi
 

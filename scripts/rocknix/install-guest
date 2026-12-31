@@ -6,10 +6,11 @@
 #
 #   install-guest [--ios DIR] [--no-helper] [--no-scripts] PACKAGE.tar.gz
 #
-# The package carries usr/libexec/{idroid-installd,idroid-dns,idroid-status-bar.dylib,
-# idroid-map-snapshot.dylib} and guest/share/Payload/Install.app. Stop iDroid before running
-# it. Unless --no-helper is given, the bundled Install.app is queued for the installer so it
-# appears on the Home Screen on the next boot.
+# The package carries usr/libexec/{idroid-daemon,idroid-status-bar.dylib,
+# idroid-map-snapshot.dylib} and guest/share/Payload/Install.app. It refreshes the guest's
+# launchd job cache with `fwprep job` (the unified daemon replaces the old dns/installd jobs).
+# Stop iDroid before running it. Unless --no-helper is given, the bundled Install.app is
+# queued for the daemon so it appears on the Home Screen on the next boot.
 
 set -eu
 
@@ -54,7 +55,7 @@ install_file() {
     mv -f "$tmp" "$target"
 }
 
-for name in idroid-installd idroid-dns idroid-status-bar.dylib idroid-map-snapshot.dylib; do
+for name in idroid-daemon idroid-status-bar.dylib idroid-map-snapshot.dylib; do
     if [ -f "$STAGE/usr/libexec/$name" ]; then
         install_file "$STAGE/usr/libexec/$name" "$LIBEXEC/$name" 755
         echo "installed $LIBEXEC/$name"
@@ -63,6 +64,9 @@ for name in idroid-installd idroid-dns idroid-status-bar.dylib idroid-map-snapsh
         exit 1
     fi
 done
+# The unified daemon replaces these legacy daemons (GuestFiles.deleteRetiredDaemons).
+rm -f "$LIBEXEC/idroid-installd" "$LIBEXEC/idroid-dns" \
+      "$LIBEXEC/idroid-location" "$LIBEXEC/idroid-cellular"
 
 if [ -d "$STAGE/guest/share/Payload/Install.app" ]; then
     share=$IOS/guest/share
@@ -79,13 +83,29 @@ else
 fi
 
 FOLDER=$IOS/guest/share/Payload/Install.app/PlugIns/Folder.appex/Folder
-if [ -x "$FOLDER" ]; then
+if [ -f "$FOLDER" ]; then
     mkdir -p "$IOS/folder-provider"
     install_file "$FOLDER" "$IOS/folder-provider/Folder" 755
     echo "installed $IOS/folder-provider/Folder"
 else
     echo "install-guest: package has no Folder.appex/Folder" >&2
     exit 1
+fi
+
+if [ -f "$STAGE/guest/iDroidAudio.driver/iDroidAudio" ]; then
+    for target in "$IOS/guest/iDroidAudio.driver" \
+                  "$ROOT/Library/Audio/Plug-Ins/HAL/iDroidAudio.driver"; do
+        parent=$(dirname "$target")
+        mkdir -p "$parent"
+        rm -rf "$target.new"
+        cp -R "$STAGE/guest/iDroidAudio.driver" "$target.new"
+        chmod 755 "$target.new/iDroidAudio"
+        rm -rf "$target.old"
+        if [ -d "$target" ]; then mv "$target" "$target.old"; fi
+        mv "$target.new" "$target"
+        rm -rf "$target.old"
+    done
+    echo "installed iDroidAudio.driver"
 fi
 
 if [ "$SCRIPTS" -eq 1 ]; then
@@ -95,6 +115,13 @@ if [ "$SCRIPTS" -eq 1 ]; then
             echo "installed $BIN/$name"
         fi
     done
+fi
+
+mkdir -p "$IOS/run"
+if [ -x "$IOS/bin/fwprep" ]; then
+    timeout 120 "$IOS/bin/fwprep" job -root "$ROOT" >> "$IOS/run/fwprep.log" 2>&1 || \
+        echo "install-guest: fwprep job failed, see $IOS/run/fwprep.log" >&2
+    echo "refreshed guest launchd jobs with fwprep job"
 fi
 
 if [ "$HELPER" -eq 1 ]; then

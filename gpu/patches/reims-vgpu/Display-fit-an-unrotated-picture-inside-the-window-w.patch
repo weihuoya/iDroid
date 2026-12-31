@@ -1,0 +1,81 @@
+From 0000000000000000000000000000000000000000 Mon Sep 17 00:00:00 2001
+From: zhangwei <zwdreams@gmail.com>
+Date: Thu, 31 Dec 2026 20:21:27 +0800
+Subject: [PATCH] Display: fit an unrotated picture inside the window with
+ REIMS_VGPU_WINDOW_FIT
+
+Signed-off-by: zhangwei <zwdreams@gmail.com>
+---
+ crates/reims-vgpu-window/src/env.rs    |  5 +++++
+ crates/reims-vgpu/src/graphics/sink.rs | 13 ++++---------
+ 2 files changed, 9 insertions(+), 9 deletions(-)
+
+diff --git a/crates/reims-vgpu-window/src/env.rs b/crates/reims-vgpu-window/src/env.rs
+index 5e5504edd429fe7ef9ca678bef28c1bde80d8aab..602f8dd8fcecadcb836bcb03fad63ef940e73f1d 100644
+--- a/crates/reims-vgpu-window/src/env.rs
++++ b/crates/reims-vgpu-window/src/env.rs
+@@ -34,6 +34,8 @@ pub const SCREENS_VAR: &str = "REIMS_VGPU_WINDOW_SCREENS";
+ pub const REFRESH_RATE_VAR: &str = "REIMS_VGPU_WINDOW_REFRESH_RATE";
+ /// The picture's rotation's variable.
+ pub const ROTATION_VAR: &str = "REIMS_VGPU_WINDOW_ROTATION";
++/// Whether an unrotated picture with another aspect than its window is fitted inside it.
++pub const FIT_VAR: &str = "REIMS_VGPU_WINDOW_FIT";
+ /// The highest refresh rate the variable takes, in hertz.
+ pub const REFRESH_RATE_MAX_HZ: f64 = 1000.0;
+ /// The live host-drag endpoint's variable.
+@@ -96,6 +98,8 @@ pub struct Settings {
+     pub drag_out_dir: Option<PathBuf>,
+     /// The picture's rotation in the window.
+     pub rotation: Rotation,
++    /// Fit an unrotated picture inside the window, centred, with the rest black.
++    pub fit: bool,
+ }
+ 
+ /// A live host-drag post's bearer token ([`HOST_DRAG_TOKEN_VAR`]). Its `Debug` writes nothing, so
+@@ -237,6 +241,7 @@ pub fn settings() -> &'static Settings {
+             host_drag_token: host_drag_token(drag_token.as_deref()),
+             host_drag_url: host_drag_endpoint,
+             rotation: parse_rotation(var(ROTATION_VAR).as_deref()),
++            fit: var(FIT_VAR).is_some_and(|value| parse_switch(&value)),
+             ..parse(borderless.as_deref(), screens.as_deref())
+         }
+     })
+diff --git a/crates/reims-vgpu/src/graphics/sink.rs b/crates/reims-vgpu/src/graphics/sink.rs
+index 821619b48008763ca027ef1821e92a5e7ef8667d..9a9b8d35c3e09926e95c3cfda59835d70cf7d019 100644
+--- a/crates/reims-vgpu/src/graphics/sink.rs
++++ b/crates/reims-vgpu/src/graphics/sink.rs
+@@ -771,14 +771,9 @@ fn strip_coordinates(rotation: Rotation) -> [f32; 8] {
+ }
+ 
+ /// `frame` (width, height) turned by `rotation`, fitted inside `region` on whole pixels and
+-/// centred; `region` unchanged without a rotation.
++/// centred.
+ fn rotation_region(region: PixelRect, frame: (u64, u64), rotation: Rotation) -> PixelRect {
+-    if rotation == Rotation::None
+-        || frame.0 == 0
+-        || frame.1 == 0
+-        || region.width == 0
+-        || region.height == 0
+-    {
++    if frame.0 == 0 || frame.1 == 0 || region.width == 0 || region.height == 0 {
+         return region;
+     }
+     let frame = if rotation.swaps_axes() {
+@@ -1691,7 +1686,7 @@ impl<P: ApiPlatform> ScanoutDraw<P> {
+             // A pass samples the surface over its place, whatever its size and format, through
+             // the display's view of it (the module doc, "Sizes" and "The display's view").
+             let frame = (surface.width(), surface.height());
+-            let place = if env::settings().rotation != Rotation::None {
++            let place = if env::settings().rotation != Rotation::None || env::settings().fit {
+                 ImagePlace::from(rotation_region(
+                     place.region,
+                     frame,
+@@ -1741,7 +1736,7 @@ impl<P: ApiPlatform> ScanoutDraw<P> {
+         }
+         let scanout = (*self.shown.scanout.lock())?;
+         let frame = (u64::from(scanout.width), u64::from(scanout.height));
+-        let place = if env::settings().rotation != Rotation::None {
++        let place = if env::settings().rotation != Rotation::None || env::settings().fit {
+             ImagePlace::from(rotation_region(place.region, frame, env::settings().rotation))
+         } else {
+             place

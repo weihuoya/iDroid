@@ -6057,6 +6057,7 @@ int main(int argc, char** argv) {
   const char* touch_control = nullptr;
   int touch_transform = 270;
   int display_rotation = 0;
+  int screen_width = 0, screen_height = 0;
   if (const char* env = getenv("IDROID_TOUCH_CONTROL")) {
     if (*env) touch_control = env;
   }
@@ -6148,6 +6149,12 @@ int main(int argc, char** argv) {
         return 2;
       }
       display_rotation_set = true;
+    } else if (!strcmp(argv[arg], "--screen") && arg + 1 < argc) {
+      if (sscanf(argv[++arg], "%dx%d", &screen_width, &screen_height) != 2 ||
+          screen_width <= 0 || screen_height <= 0) {
+        fprintf(stderr, "gpu-host: --screen takes WxH\n");
+        return 2;
+      }
 #endif
     } else {
       break;
@@ -6199,6 +6206,7 @@ int main(int argc, char** argv) {
             "  --touch-transform DEG  rotation in degrees for touches (default 270)\n"
             "  --rotation DEG   rotate the display counter-clockwise by 0, 90, 180 or 270 degrees,\n"
             "                   with its touches and the guest's orientation (default 0)\n"
+            "  --screen WxH     the output's logical size: touches map through the fitted frame\n"
 #endif
             );
     return 2;
@@ -6275,7 +6283,9 @@ int main(int argc, char** argv) {
   }
   if (panel_port > 0) {
     auto* touch = new LinuxTouchLink(say, panel_port, touch_device ? touch_device : "", touch_transform,
-                                     display_rotation, touch_control ? touch_control : "");
+                                     display_rotation, touch_control ? touch_control : "",
+                                     static_cast<int>(mode_width), static_cast<int>(mode_height),
+                                     screen_width, screen_height);
     touch->start();
   }
 #endif
