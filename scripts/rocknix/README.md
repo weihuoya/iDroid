@@ -26,26 +26,28 @@ placed there are read-only in Files, matching the Android port's folder provider
 ## Orientation and direct scanout
 
 `idroid start --orientation landscape|portrait` (or the rockdash startup orientation when no
-argument is given) boots the guest panel at the selected orientation's own geometry instead
-of rotating the picture in the GPU host. `gpu-host` always gets
-`vk_wsi_wayland_prerotate=270` (Mesa Turnip's `VK_QCOM_rotated_copy_commands` WSI
-pre-rotation for sway's 90-degree output), so the fullscreen window's swapchain buffers are
-in the panel's `1440x2560` scanout orientation and sway **direct-scans them out** in both
-modes: in `/sys/kernel/debug/dri/0/state` the active primary-plane framebuffer is
-`gpu-host`'s Vulkan swapchain BO (size `1440x2560`, vmas in `gpu-host`/`sway`/`mdp_kms`),
-not a sway composite. Rocknix's `WLR_OUTPUT_ROTATE_PLANE_MAX_HEIGHT=1088` cannot plane-rotate
-a 1440-line frame; WSI pre-rotation is the intended path at 1440p.
+argument is given) chooses how the handheld is held. iOS always boots the panel's native
+portrait phone geometry (`--panel 1440x2560`) and keeps its orientation sensor portrait
+(`--sensor-orientation 1`), so iOS lays out like a phone and apps do not follow a rotation
+sensor. `gpu-host` always gets `vk_wsi_wayland_prerotate=270` (Mesa Turnip's
+`VK_QCOM_rotated_copy_commands` WSI pre-rotation for sway's 90-degree output), so the
+fullscreen window's swapchain buffers are in the panel's `1440x2560` scanout orientation and
+sway **direct-scans them out** in both modes: in `/sys/kernel/debug/dri/0/state` the active
+primary-plane framebuffer is `gpu-host`'s Vulkan swapchain BO (size `1440x2560`, vmas in
+`gpu-host`/`sway`/`mdp_kms`), not a sway composite. Rocknix's
+`WLR_OUTPUT_ROTATE_PLANE_MAX_HEIGHT=1088` cannot plane-rotate a 1440-line frame; WSI
+pre-rotation is the intended path at 1440p.
 
-- **landscape**: guest `--panel` and `gpu-host --mode` are the DRM panel's native `1440x2560`
-  turned with the desktop (`2560x1440`), so SpringBoard and apps lay out natively in
-  landscape; no app follows the orientation sensor.
-- **portrait**: guest `--panel` and `--mode` are the native `1440x2560`; the window
-  remains the landscape output, so `REIMS_VGPU_WINDOW_FIT=1` fits the portrait frame
-  upright and centred in the `2560x1440` window with black bars (render pass clears the
-  rest), and `gpu-host --screen 2560x1440` maps touches through the same fitted rectangle.
-  WSI pre-rotation turns that fitted `2560x1440` picture into the same `1440x2560` scanout
-  buffers, so portrait is direct-scanned out too. The orientation sensor stays portrait, so
-  apps render natively in portrait.
+- **landscape** (handheld held horizontally): `gpu-host` runs `--rotation 0` with
+  `REIMS_VGPU_WINDOW_FIT=1`, which fits the `1440x2560` phone frame upright and centred in
+  the `2560x1440` output (810x1440 with black bars left and right), and
+  `gpu-host --screen 2560x1440` maps touches through the same fitted rectangle.
+- **portrait** (handheld held vertically): the same `1440x2560` phone frame is rotated 90
+  degrees counter-clockwise by `gpu-host --rotation 90` to fill the `2560x1440` window;
+  combined with the panel's 90-degree output transform it fills the whole physical screen
+  and is upright when the handheld is held vertically. LinuxTouchLink maps touches directly
+  to the portrait panel coordinates; `--sensor-orientation 1` keeps iOS in its portrait
+  phone layout rather than reporting a landscape sensor.
 
 `idroid status` reports the active mode from `IDROID_ORIENTATION` in the host environment.
 Switching orientation re-creates the guest display mode (MobileGestalt cache refresh on the
@@ -57,28 +59,28 @@ On the device, after `idroid start --orientation landscape` (or `portrait`) and 
 Screen is showing with the window focused:
 
 1. `idroid status` reports `window: true`, `panel_listening: true` and the expected
-   `active_orientation`.
-2. `python3 tools/panel.py shot` is `2560x1440` in landscape and `1440x2560` in portrait,
-   with SpringBoard laid out natively in that orientation and no app auto-rotation.
-   `grim` of the physical output is `2560x1440` in both: landscape fills the screen;
-   portrait is fitted to `810x1440+875+0` (`magick ... -fuzz 3% -trim` reports the box within
-   a pixel) with black pillarbox bars.
+   `active_orientation`. `viewer.log` shows `touch link: ... transform 270, rotation 0` in
+   landscape and `rotation 90` in portrait, and `touch link: orientation 1` in both.
+2. `python3 tools/panel.py shot` is `1440x2560` in both modes with SpringBoard laid out
+   natively as a portrait phone UI. `grim` of the physical output is `2560x1440`: landscape
+   is fitted to `810x1440+875+0` (`magick ... -fuzz 3% -trim` reports the box within a
+   pixel) with black pillarbox bars; portrait fills `2560x1440+0+0` and shows the phone UI
+   rotated 90 degrees counter-clockwise (upright when the handheld is held vertically).
 3. Direct scanout: sample the active plane framebuffer ID from
    `/sys/kernel/debug/dri/0/state` (`plane[...]: plane-0`, `fb=N`), then find the
    `user fb: ... ( ..., ID:N)` block in `/sys/kernel/debug/dri/0/fb`; it contains a
    `gpu:gpu-host` vma (the gpu-host swapchain BO) rather than only `gpu:sway`. While the
-   guest presents frames the active framebuffer cycles through four `1440x2560@XR24`
-   gpu-host swapchain FBs; `sway` stays near 0.3% CPU. A static scene can keep the last
-   committed buffer (sway's own, if the last commit was a composition) until the next guest
-   frame; a touch or page swipe makes the switch to direct scanout.
+   guest presents frames the active framebuffer cycles through gpu-host swapchain FBs;
+   `sway` stays near 0.3% CPU. A static scene can keep the last committed buffer (sway's
+   own, if the last commit was a composition) until the next guest frame.
 4. Touch: tap through the real Goodix input path by writing a multitouch sequence to
    `/dev/input/event2` (ABS_MT_SLOT 0, ABS_MT_TRACKING_ID 1, `ABS_MT_POSITION_X/Y` in the
    Goodix 0..1439 / 0..2559 ranges, SYN_REPORT, release), or tap on the device. For the dock
-   Phone icon, landscape panel `(0.0875, 0.844)` is raw `(225, 224)` and portrait panel
-   `(0.140, 0.887)` is raw `(162, 988)`. `MobilePhone` starts and shows its native landscape
-   phone screen or native portrait phone screen; `viewer.log` records
-   `touch link: down slot 0 at 0.088, 0.844` (landscape) or `0.140, 0.887` (portrait) on
-   the first touch.
+   icons, landscape uses the fitted rectangle and portrait direct panel coordinates:
+   Phone panel `(0.140, 0.888)` is raw `(162, 988)` in landscape and `(201, 2272)` in
+   portrait; Safari panel `(0.374, 0.888)` is raw `(161, 1178)` in landscape and
+   `(538, 2272)` in portrait. `MobilePhone` and `MobileSafari` start and show their
+   portrait phone UIs in both modes (the browser does not rotate to landscape).
 
 ## Guest helpers, IPA installation and timezone
 
