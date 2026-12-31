@@ -755,12 +755,11 @@ cmd_start() {
     fi
     local host_env_args=(--setenv="IDROID_ORIENTATION=$orientation")
     local host_env_setsid=("IDROID_ORIENTATION=$orientation")
-    if [ "$orientation" = "landscape" ]; then
-        # Mesa WSI pre-rotates the swapchain into the panel's orientation, so sway can scan
-        # the fullscreen window out directly instead of compositing it.
-        host_env_args+=(--setenv=vk_wsi_wayland_prerotate=270)
-        host_env_setsid+=("vk_wsi_wayland_prerotate=270")
-    else
+    # Mesa WSI pre-rotates the swapchain into the panel's orientation, so sway can scan
+    # the fullscreen window out directly instead of compositing it.
+    host_env_args+=(--setenv=vk_wsi_wayland_prerotate=270)
+    host_env_setsid+=("vk_wsi_wayland_prerotate=270")
+    if [ "$orientation" != "landscape" ]; then
         # Fit the portrait frame centred in the landscape output instead of stretching it.
         host_env_args+=(--setenv=REIMS_VGPU_WINDOW_FIT=1)
         host_env_setsid+=("REIMS_VGPU_WINDOW_FIT=1")
